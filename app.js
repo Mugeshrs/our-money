@@ -1370,10 +1370,17 @@ How to help:
         : `<div class="note">No debts yet. <button type="button" class="link" data-act="newDebt">Add a debt first</button></div>`;
     }
     const byLabel = { expense: 'Paid by', income: 'Received by', saving: 'From', debtpay: 'Paid by', settle: 'Who paid back' }[t];
-    fields += `<div class="field"><span class="field-label">${byLabel}</span>${pills('by', whoItems(t !== 'settle'), v.by, t === 'settle' || t === 'expense' ? 'data-rerender' : '')}</div>`;
+    // Expenses: credit cards are payers too ("💳 Mugesh’s HDFC card") — picking one sets who paid and adds it to the card bill.
+    const payerItems = t === 'expense' ? [...whoItems(true), ...cards().map((c) => [`card:${c.id}`, `💳 ${c.owner && c.owner !== 'joint' ? P(c.owner) + '’s ' : ''}${c.name}`])] : whoItems(t !== 'settle');
+    if (t === 'expense' && v.method && v.method.startsWith('card:') && !String(v.by).startsWith('card:') && byId('debts', v.method.slice(5))) v.by = v.method;
+    fields += `<div class="field"><span class="field-label">${byLabel}</span>${pills('by', payerItems, v.by, t === 'settle' || t === 'expense' ? 'data-rerender' : '')}</div>`;
     if (t === 'expense') {
-      const mi = methodItems(v.by), mv = mi.some(([k]) => k === v.method) ? v.method : (mi.some(([k]) => k === prefs.lastMethod) ? prefs.lastMethod : 'upi');
-      fields += `<div class="field"><span class="field-label">Paid with</span>${pills('method', mi, mv)}</div>`;
+      const onCard = String(v.by).startsWith('card:') ? byId('debts', v.by.slice(5)) : null;
+      if (onCard) fields += `<div class="note">💳 Added to <b>${esc(onCard.name)}</b>’s bill${onCard.owner && onCard.owner !== 'joint' ? ` (paid by ${esc(P(onCard.owner))})` : ''}. You’ll be reminded before the due date.</div>`;
+      else {
+        const mi = methodItems(v.by).filter(([k]) => !k.startsWith('card:')), mv = mi.some(([k]) => k === v.method) ? v.method : (mi.some(([k]) => k === prefs.lastMethod) ? prefs.lastMethod : 'upi');
+        fields += `<div class="field"><span class="field-label">Paid with</span>${pills('method', mi, mv)}</div>`;
+      }
     }
     if (t === 'settle') fields += `<div class="note">${esc(P(v.by))} pays <b>${esc(P(other(v.by)))}</b> back for shared expenses.</div>`;
     if (t === 'expense') {
@@ -1500,11 +1507,12 @@ How to help:
     tx(v, submitter) {
       const amount = r2(v.amount);
       if (!(amount > 0)) return toast('Enter an amount');
+      if (String(v.by).startsWith('card:')) { const c = byId('debts', v.by.slice(5)); v.method = v.by; v.by = c && c.owner && c.owner !== 'joint' ? c.owner : (c && c.owner === 'joint' ? 'joint' : prefs.me); }
       const t = { id: v.id || uid(), createdAt: +v.createdAt || Date.now(), type: v.type, amount, date: v.date || todayISO(), by: v.by || prefs.me };
       if (v.note && v.note.trim()) t.note = v.note.trim();
       if (t.type === 'expense') {
         t.category = v.category;
-        if (v.method) { t.method = v.method; prefs.lastMethod = v.method; savePrefs(); }
+        if (v.method) { t.method = v.method; if (!v.method.startsWith('card:')) { prefs.lastMethod = v.method; savePrefs(); } }
         t.share = v.splitMode === 'p1' ? 100 : v.splitMode === 'p2' ? 0 : v.splitMode === 'custom' ? clamp(Math.round(+v.share || 0), 0, 100) : S().defaultShare;
       } else if (t.type === 'income') { t.category = v.category; if (v.forMonth && v.forMonth !== t.date.slice(0, 7)) t.forMonth = v.forMonth; }
       else if (t.type === 'saving') { t.goalId = v.goalId || ''; if (v.withdraw === 'on') t.withdraw = true; }

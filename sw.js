@@ -1,6 +1,6 @@
 // Offline support: network-first for the app's own files, cache as fallback.
 // GitHub / Claude API calls are never cached.
-const CACHE = 'our-money-v11';
+const CACHE = 'our-money-v12';
 const ASSETS = ['./', './index.html', './styles.css', './app.js', './manifest.webmanifest', './icons/icon.svg', './icons/icon-192.png', './icons/icon-512.png'];
 
 self.addEventListener('install', (e) => {
