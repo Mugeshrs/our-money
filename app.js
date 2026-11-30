@@ -220,7 +220,11 @@
   }
   // Payment methods for an expense: cash, UPI, bank, or one of your credit cards (card:<debtId>).
   const cards = () => live('debts').filter((d) => d.kind === 'card' && !d.closed);
-  function methodItems() { return [['cash', '💵 Cash'], ['upi', '📱 UPI'], ...cards().map((c) => [`card:${c.id}`, `💳 ${c.name}`]), ['debit', '🏧 Debit card'], ['bank', '🏦 Bank']]; }
+  // Cards of the person paying (and joint cards).
+  function methodItems(by) {
+    const mine = cards().filter((c) => !by || by === 'joint' || !c.owner || c.owner === 'joint' || c.owner === by);
+    return [['cash', '💵 Cash'], ['upi', '📱 UPI'], ...mine.map((c) => [`card:${c.id}`, `💳 ${c.owner && c.owner !== 'joint' && by === 'joint' ? P(c.owner) + '’s ' : ''}${c.name}`]), ['debit', '🏧 Debit card'], ['bank', '🏦 Bank']];
+  }
   function methodLabel(m) {
     if (!m) return '';
     if (m.startsWith('card:')) { const c = byId('debts', m.slice(5)); return `💳 ${c ? c.name : 'Credit card'}`; }
@@ -259,6 +263,7 @@
   function plansFor(m) {
     return live('plans')
       .filter((p) => (p.recurring ? (p.startMonth || '0000-00') <= m && (!p.endMonth || m <= p.endMonth) && (!(p.every > 1) || monthsBetween(p.startMonth, m) % p.every === 0) : p.month === m))
+      .filter((p) => { if (!p.card || planDoneTx(p, m)) return true; const d = byId('debts', p.debtId); return d && !d.closed && debtStats(d).remaining > 0; }) // nothing to pay on the card → no to-do
       .sort((a, b) => (a.dueDay || 99) - (b.dueDay || 99) || String(a.title).localeCompare(b.title));
   }
   const planDoneTx = (p, m) => {
@@ -845,31 +850,22 @@
     const firstM = all.reduce((a, t) => (monthOf(t) < a ? monthOf(t) : a), '9999-99');
     let from = addMonths(m, -5); if (firstM > from) from = firstM;
     if (from > m) return '';
-    const months = []; for (let x = from; x <= m; x = addMonths(x, 1)) months.push(x);
+    const months = []; for (let x = m; x >= from; x = addMonths(x, -1)) months.push(x); // newest first
     const data = months.map((x) => { const s = monthStats(x); return { m: x, inc: s.income, exp: s.expense, sav: Math.max(0, s.saving) + s.debt }; });
-    // Scale against the usual monthly income too, so a small amount looks small.
     const salaries = (+S().salary.p1 || 0) + (+S().salary.p2 || 0);
     const max = Math.max(1, salaries, ...data.flatMap((d) => [d.inc, d.exp, d.sav]));
-    const W = 340, H = 170, base = 140, top = 22, n = months.length;
-    const gw = Math.min(W / n, 64), x0all = (W - gw * n) / 2, bw = Math.min(12, (gw - 12) / 3);
-    const y = (v) => base - (v / max) * (base - top);
-    const series = [['inc', 'var(--pos)', 'Income'], ['exp', 'var(--neg)', 'Spent'], ['sav', 'var(--accent)', 'Saved & debt paid']];
-    const bars = data.map((d, i) => {
-      const gx = x0all + gw * i, cx = gx + gw / 2, x0 = cx - (bw * 3 + 4) / 2;
-      return `<g class="tgroup${d.m === m ? ' cur' : ''}" data-act="goMonth" data-m="${d.m}">
-        <rect x="${(gx + 2).toFixed(1)}" y="0" width="${(gw - 4).toFixed(1)}" height="${H}" rx="8" class="thit"/>
-        ${series.map(([k, c], j) => { const v = d[k]; const h = Math.max(base - y(v), v ? 2 : 0); return `<rect x="${(x0 + j * (bw + 2)).toFixed(1)}" y="${(base - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${c}"><title>${monthLabel(d.m, true)} · ${series[j][2]}: ${money(v)}</title></rect>`; }).join('')}
-        ${d.exp ? `<text x="${(x0 + bw + 2 + bw / 2).toFixed(1)}" y="${(y(d.exp) - 5).toFixed(1)}" text-anchor="middle" class="tval">${shortMoney(d.exp)}</text>` : ''}
-        <text x="${cx.toFixed(1)}" y="${H - 9}" text-anchor="middle" class="tlabel">${monthLabel(d.m, true).split(' ')[0]}</text></g>`;
-    }).join('');
-    const grid = [0.5, 1].map((f) => `<line x1="0" x2="${W}" y1="${y(max * f)}" y2="${y(max * f)}" class="tgrid"/><text x="2" y="${y(max * f) - 3}" class="taxis">${shortMoney(max * f)}</text>`).join('');
-    const cur = data[n - 1], prev = n > 1 ? data[n - 2] : null;
+    const series = [['inc', 'var(--pos)', 'Income'], ['exp', 'var(--neg)', 'Spent'], ['sav', 'var(--accent)', 'Saved & debts']];
+    const n = months.length, cur = data[0], prev = n > 1 ? data[1] : null;
     const delta = prev && prev.exp && m <= thisMonth() ? Math.round(((cur.exp - prev.exp) / prev.exp) * 100) : null;
     return `<section class="card"><div class="card-head"><h3>${n > 1 ? `Last ${n} months` : 'This month'}</h3>${delta !== null ? `<span class="small ${delta > 0 ? 'neg' : 'pos'}">Spending ${delta > 0 ? '▲' : '▼'} ${Math.abs(delta)}% vs ${monthLabel(prev.m, true).split(' ')[0]}</span>` : ''}</div>
-      <svg class="trend" viewBox="0 0 ${W} ${H}" role="img" aria-label="Income, spending and savings by month">${grid}<line x1="0" x2="${W}" y1="${base}" y2="${base}" class="tbase"/>${bars}</svg>
-      <div class="legend dark">${series.map(([, c, l]) => `<span style="--c:${c}">${l}</span>`).join('')}</div>
+      <div class="legend dark" style="margin:0 0 10px">${series.map(([, c, l]) => `<span style="--c:${c}">${l}</span>`).join('')}</div>
+      <div class="hmonths">${data.map((d) => `<button class="hmonth ${d.m === m ? 'cur' : ''}" data-act="goMonth" data-m="${d.m}">
+        <span class="hm-label">${esc(monthLabel(d.m, true).split(' ')[0])}</span>
+        <span class="hm-bars">${series.map(([k, c, l]) => `<span class="hm-row" title="${esc(l)}"><span class="hm-track"><i style="width:${Math.max(d[k] ? 1.5 : 0, (d[k] / max) * 100).toFixed(1)}%;background:${c}"></i></span><span class="hm-val">${d[k] ? money(d[k]) : '—'}</span></span>`).join('')}</span>
+      </button>`).join('')}</div>
     </section>`;
   }
+
 
 
   /* ---------- unspent budget: move to savings or to another budget ---------- */
@@ -1319,6 +1315,23 @@ How to help:
     clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), action ? 6000 : 2600);
   }
 
+  /* ---------- one-tap payments ---------- */
+  // Amount already known → record it now and offer Undo; otherwise open the form to ask.
+  function quickPay(v, label) {
+    const amount = r2(v.amount);
+    if (!(amount > 0)) return openTx({ ...v, amount: '' });
+    const id = uid();
+    const vals = { splitMode: 'eq', share: S().defaultShare, date: todayISO(), ...v, id, createdAt: String(Date.now()), amount: String(amount) };
+    if (v.type === 'expense' && !vals.method) vals.method = prefs.lastMethod || 'upi';
+    FORMS.tx(vals);
+    toastHold = 0;
+    toast(`✔ ${label} · ${money(amount)}`, { label: 'Undo', fn: () => {
+      del('tx', id);
+      if (v.planId) { const pl = byId('plans', v.planId); if (pl && pl.done) { const done = { ...pl.done }; delete done[v.planMonth]; put('plans', { ...pl, done }); } }
+      commit(); toast('Undone');
+    } });
+  }
+
   /* ---------- forms ---------- */
   function txToVals(t) {
     const sh = shareOf(t);
@@ -1357,9 +1370,9 @@ How to help:
         : `<div class="note">No debts yet. <button type="button" class="link" data-act="newDebt">Add a debt first</button></div>`;
     }
     const byLabel = { expense: 'Paid by', income: 'Received by', saving: 'From', debtpay: 'Paid by', settle: 'Who paid back' }[t];
-    fields += `<div class="field"><span class="field-label">${byLabel}</span>${pills('by', whoItems(t !== 'settle'), v.by, t === 'settle' ? 'data-rerender' : '')}</div>`;
+    fields += `<div class="field"><span class="field-label">${byLabel}</span>${pills('by', whoItems(t !== 'settle'), v.by, t === 'settle' || t === 'expense' ? 'data-rerender' : '')}</div>`;
     if (t === 'expense') {
-      const mi = methodItems(), mv = mi.some(([k]) => k === v.method) ? v.method : (mi.some(([k]) => k === prefs.lastMethod) ? prefs.lastMethod : 'upi');
+      const mi = methodItems(v.by), mv = mi.some(([k]) => k === v.method) ? v.method : (mi.some(([k]) => k === prefs.lastMethod) ? prefs.lastMethod : 'upi');
       fields += `<div class="field"><span class="field-label">Paid with</span>${pills('method', mi, mv)}</div>`;
     }
     if (t === 'settle') fields += `<div class="note">${esc(P(v.by))} pays <b>${esc(P(other(v.by)))}</b> back for shared expenses.</div>`;
@@ -1408,7 +1421,7 @@ How to help:
       </div>
       ${isCard ? `
       <div class="cols2">
-        <label class="field"><span>Bill due day of month</span><input type="number" name="dueDay" min="1" max="31" step="1" required value="${esc(d.dueDay || '')}" placeholder="e.g. 5"></label>
+        <label class="field"><span>Next bill due date <span class="hint">(repeats monthly)</span></span><input type="date" name="dueDate" required value="${esc(d.dueDate || (d.dueDay ? (() => { const m = todayISO().slice(8, 10) <= pad(d.dueDay) ? thisMonth() : addMonths(thisMonth(), 1); return `${m}-${pad(Math.min(d.dueDay, daysInMonth(m)))}`; })() : ''))}"></label>
         <label class="field"><span>Credit limit <span class="hint">(optional)</span></span><input type="number" name="limit" min="0" step="1" inputmode="decimal" value="${esc(d.limit || '')}"></label>
       </div>
       <input type="hidden" name="repay" value="emi">` : `
@@ -1429,12 +1442,12 @@ How to help:
       </div>
       <label class="field"><span>Due day of month</span><input type="number" name="dueDay" min="1" max="31" step="1" value="${esc(d.dueDay || '')}"></label>`}
       <div class="cols2">
-        <label class="field"><span>Whose debt</span><select name="owner">${whoItems().map(([k, l]) => `<option value="${k}" ${k === (d.owner || 'joint') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
+        <label class="field"><span>${isCard ? 'Whose card' : 'Whose debt'}</span><select name="owner">${whoItems().map(([k, l]) => `<option value="${k}" ${k === (d.owner || 'joint') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
         <label class="field"><span>Note</span><input type="text" name="note" maxlength="120" value="${esc(d.note || '')}" placeholder="${io ? 'Bank, pledge no., grams…' : ''}"></label>
       </div>
       ${d.id ? '' : `<label class="switch"><input type="checkbox" name="addPlan" ${addPlanOn ? 'checked' : ''}> ${io ? 'Remind me in Plan when interest is due' : isCard ? 'Add the card bill to the monthly plan checklist' : 'Add the EMI to the monthly plan checklist'}</label>`}
       <div class="note">${isCard
-        ? 'When you pay for something with this card (choose it under <b>Paid with</b>), it’s added to the bill. <b>Pay bill</b> brings it down. You get a reminder 3 days before the due day, and if it’s missed.'
+        ? 'When the card’s owner pays for something with it (choose it under <b>Paid with</b>), it’s added to the bill. <b>Pay bill</b> brings it down. You get a reminder 3 days before the due day, and if it’s missed.'
         : io
         ? 'Interest is worked out on the principal still owed. <b>Pay interest</b> keeps the loan the same; <b>Pay principal</b> reduces it. You’ll get a reminder 7 days before each due date.'
         : 'Enter what you owe <b>today</b>. Record each payment with “Record payment” — the remaining amount goes down until you close it. If interest is added, edit the amount.'}</div>
@@ -1523,7 +1536,7 @@ How to help:
         Object.assign(d, { repay: 'interest', rateUnit: v.rateUnit === 'month' ? 'month' : 'year', every: clamp(+v.every || 3, 1, 12), startDate: v.startDate || todayISO(), endDate: v.endDate || '', emi: 0 });
         d.dueDay = +d.startDate.slice(8, 10);
       } else { d.repay = 'emi'; delete d.rateUnit; delete d.every; delete d.startDate; delete d.endDate; }
-      if (d.kind === 'card') { d.limit = r2(v.limit) || 0; d.emi = 0; } else delete d.limit;
+      if (d.kind === 'card') { d.limit = r2(v.limit) || 0; d.emi = 0; if (v.dueDate) d.dueDay = +v.dueDate.slice(8, 10); delete d.dueDate; } else delete d.limit;
       if (!old.id) d.createdOn = todayISO();
       put('debts', d);
       if (!v.id && v.addPlan === 'on' && d.repay === 'interest') {
@@ -1728,9 +1741,9 @@ How to help:
     },
     payDebt: (el) => {
       const d = byId('debts', el.dataset.id), by = d.owner && d.owner !== 'joint' ? d.owner : prefs.me;
-      if (isInterestOnly(d)) return openTx({ type: 'debtpay', debtId: d.id, part: 'interest', period: nextDue(d), amount: interestDue(d) || '', by, note: '' });
-      if (d.kind === 'card') return openTx({ type: 'debtpay', debtId: d.id, amount: debtStats(d).remaining || '', by });
-      openTx({ type: 'debtpay', debtId: d.id, amount: d.emi ? Math.min(d.emi, debtStats(d).remaining) : '', by });
+      if (isInterestOnly(d)) return quickPay({ type: 'debtpay', debtId: d.id, part: 'interest', period: nextDue(d), amount: interestDue(d), by }, `${d.name} interest paid`);
+      if (d.kind === 'card') return quickPay({ type: 'debtpay', debtId: d.id, amount: debtStats(d).remaining, by }, `${d.name} bill paid`);
+      quickPay({ type: 'debtpay', debtId: d.id, amount: d.emi ? Math.min(d.emi, debtStats(d).remaining) : 0, by }, `${d.name} EMI paid`);
     },
     payPrincipal: (el) => { const d = byId('debts', el.dataset.id); openTx({ type: 'debtpay', debtId: d.id, part: 'principal', amount: '', by: d.owner && d.owner !== 'joint' ? d.owner : prefs.me }); },
     closeDebt: (el) => {
@@ -1757,9 +1770,9 @@ How to help:
       const m = ui.month;
       const day = p.dueDay ? clamp(p.dueDay, 1, daysInMonth(m)) : 1;
       const date = m === thisMonth() ? todayISO() : `${m}-${pad(day)}`;
-      if (p.card) { const d = byId('debts', p.debtId); return openTx({ type: 'debtpay', debtId: p.debtId, amount: d ? debtStats(d).remaining || '' : '', by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m }); }
-      if (p.interest) { const d = byId('debts', p.debtId); const due = d && dueDates(d, 400).find((x) => x.startsWith(m)); return openTx({ type: 'debtpay', debtId: p.debtId, part: 'interest', period: due || nextDue(d), amount: d ? interestDue(d) : p.amount, by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m }); }
-      openTx({ type: p.kind, amount: p.amount, category: p.category, goalId: p.goalId, debtId: p.debtId, by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m });
+      if (p.card) { const d = byId('debts', p.debtId); return quickPay({ type: 'debtpay', debtId: p.debtId, amount: d ? debtStats(d).remaining : 0, by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m }, `${p.title} paid`); }
+      if (p.interest) { const d = byId('debts', p.debtId); const due = d && dueDates(d, 400).find((x) => x.startsWith(m)); return quickPay({ type: 'debtpay', debtId: p.debtId, part: 'interest', period: due || nextDue(d), amount: d ? interestDue(d) : p.amount, by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m }, `${p.title} paid`); }
+      quickPay({ type: p.kind, amount: p.amount, category: p.category, goalId: p.goalId, debtId: p.debtId, by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m }, `${p.title} done`);
     },
     planUndo: (el) => {
       const p = byId('plans', el.dataset.id); if (!p) return;

@@ -419,3 +419,14 @@ svg.trend { width: 100%; max-width: 520px; height: auto; display: block; margin:
 .due-box.soon { background: color-mix(in srgb, var(--warn) 14%, var(--surface)); }
 .due-box.over { background: color-mix(in srgb, var(--neg) 14%, var(--surface)); }
 .card .row .btn.sm { margin-left: 8px; flex: none; }
+/* months chart: horizontal bars */
+.hmonths { display: grid; gap: 6px; }
+.hmonth { all: unset; box-sizing: border-box; display: grid; grid-template-columns: 38px minmax(0, 1fr); gap: 10px; align-items: center; padding: 8px 8px; border-radius: 12px; cursor: pointer; }
+.hmonth:hover, .hmonth.cur { background: var(--surface-2); }
+.hm-label { font-size: 13px; color: var(--muted); font-weight: 600; }
+.hmonth.cur .hm-label { color: var(--text); }
+.hm-bars { display: grid; gap: 5px; min-width: 0; }
+.hm-row { display: grid; grid-template-columns: minmax(0, 1fr) 82px; gap: 8px; align-items: center; }
+.hm-track { height: 8px; border-radius: 99px; background: color-mix(in srgb, var(--line) 60%, transparent); overflow: hidden; }
+.hm-track i { display: block; height: 100%; border-radius: 99px; }
+.hm-val { font-size: 12px; text-align: right; font-variant-numeric: tabular-nums; color: var(--muted); white-space: nowrap; }
