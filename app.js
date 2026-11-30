@@ -58,7 +58,7 @@
       version: 1,
       settings: {
         setupDone: false, currency: guessCurrency(), people: { p1: '', p2: '' }, salary: { p1: 0, p2: 0 },
-        defaultShare: 50, expenseCats: DEF_EXP.slice(), incomeCats: DEF_INC.slice(), budgets: {}, budgetAdj: {}, leftoverUsed: {}, alertAt: 80, updatedAt: 0,
+        defaultShare: 50, expenseCats: DEF_EXP.slice(), incomeCats: DEF_INC.slice(), budgets: {}, budgetAdj: {}, leftoverUsed: {}, alertAt: 80, salaryDay: 0, updatedAt: 0,
       },
       tx: [], goals: [], debts: [], plans: [],
     };
@@ -71,6 +71,7 @@
     s.salary = Object.assign({}, f.settings.salary, s.salary);
     s.budgets = s.budgets && typeof s.budgets === 'object' ? s.budgets : {};
     s.alertAt = clamp(Math.round(+s.alertAt || 80), 50, 100);
+    s.salaryDay = clamp(Math.round(+s.salaryDay || 0), 0, 31);
     for (const k of ['budgetAdj', 'leftoverUsed']) s[k] = s[k] && typeof s[k] === 'object' ? s[k] : {};
     if (!Array.isArray(s.expenseCats) || !s.expenseCats.length) s.expenseCats = DEF_EXP.slice();
     if (!Array.isArray(s.incomeCats) || !s.incomeCats.length) s.incomeCats = DEF_INC.slice();
@@ -147,7 +148,22 @@
 
   /* ---------- calculations ---------- */
   const shareOf = (t) => (Number.isFinite(+t.share) ? clamp(+t.share, 0, 100) : S().defaultShare);
-  const txIn = (m) => live('tx').filter((t) => t.date && t.date.startsWith(m));
+  const monthOf = (t) => t.forMonth || (t.date || '').slice(0, 7);
+  const txIn = (m) => live('tx').filter((t) => t.date && monthOf(t) === m);
+  // Month a salary dated `date` belongs to, given the "credited early" setting.
+  function salaryMonthFor(date) {
+    const d = S().salaryDay, m = date.slice(0, 7);
+    if (!d) return m;
+    const due = Math.min(d, daysInMonth(m));
+    return +date.slice(8, 10) >= due - 5 ? addMonths(m, 1) : m; // a few days early still counts
+  }
+  // Date a salary for month m is normally credited.
+  function salaryDateFor(m) {
+    const d = S().salaryDay;
+    if (!d) return m === thisMonth() ? todayISO() : `${m}-01`;
+    const prev = addMonths(m, -1), iso = `${prev}-${pad(Math.min(d, daysInMonth(prev)))}`;
+    return iso > todayISO() ? todayISO() : iso;
+  }
   const sortTx = (a, b) => (a.date === b.date ? (b.createdAt || 0) - (a.createdAt || 0) : a.date < b.date ? 1 : -1);
 
   function monthStats(m) {
@@ -240,6 +256,7 @@
     if (showDate) bits.push(dateLabel(t.date));
     if (t.type !== 'settle') bits.push(`<span class="tag ${t.by}">${esc(P(t.by))}</span>`);
     const sp = splitText(t); if (sp) bits.push(esc(sp));
+    if (t.forMonth && t.forMonth !== t.date.slice(0, 7)) bits.push(`<b>for ${esc(monthLabel(t.forMonth, true).split(' ')[0])}</b>`);
     if (t.note) bits.push(esc(t.note));
     return `<button class="row" data-act="editTx" data-id="${t.id}">
       <div class="ico">${i.ico}</div>
@@ -283,13 +300,18 @@
   }
   function salaryPrompts(m) {
     if (m > thisMonth()) return '';
+    const months = [m];
+    if (m === thisMonth() && S().salaryDay) {
+      const next = addMonths(m, 1);
+      if (salaryDateFor(next) <= todayISO() && salaryMonthFor(todayISO()) === next) months.push(next);
+    }
     const out = [];
-    for (const p of PEOPLE) {
+    for (const mm of months) for (const p of PEOPLE) {
       const amt = +S().salary[p] || 0;
       if (!amt) continue;
-      const got = txIn(m).some((t) => t.type === 'income' && t.by === p && /salary/i.test(t.category || ''));
-      if (!got) out.push(`<div class="prompt">${avatar(p, true)}<div class="txt"><b>${esc(P(p))}’s salary</b> for ${esc(monthLabel(m, true))} isn’t added yet · ${money(amt)}</div>
-        <button class="btn sm primary" data-act="addSalary" data-p="${p}">Add</button></div>`);
+      const got = txIn(mm).some((t) => t.type === 'income' && t.by === p && /salary/i.test(t.category || ''));
+      if (!got) out.push(`<div class="prompt">${avatar(p, true)}<div class="txt"><b>${esc(P(p))}’s salary</b> for ${esc(monthLabel(mm, true))} isn’t added yet · ${money(amt)}</div>
+        <button class="btn sm primary" data-act="addSalary" data-p="${p}" data-m="${mm}">Add</button></div>`);
     }
     return out.join('');
   }
@@ -528,6 +550,10 @@
           <label class="field"><span>${esc(P('p1'))}’s monthly salary</span><input type="number" name="sal1" min="0" step="1" inputmode="decimal" value="${esc(st.salary.p1 || '')}"></label>
           <label class="field"><span>${esc(P('p2'))}’s monthly salary</span><input type="number" name="sal2" min="0" step="1" inputmode="decimal" value="${esc(st.salary.p2 || '')}"></label>
         </div>
+        <label class="field"><span>When is salary credited?</span><select name="salaryDay">
+          <option value="0" ${!st.salaryDay ? 'selected' : ''}>During the same month</option>
+          ${[20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31].map((d) => `<option value="${d}" ${st.salaryDay === d ? 'selected' : ''}>On the ${d}${d === 21 || d === 31 ? 'st' : d === 22 ? 'nd' : d === 23 ? 'rd' : 'th'} of the month before (e.g. ${d} Nov → December’s salary)</option>`).join('')}
+        </select></label>
         <div class="cols2">
           <label class="field"><span>Currency</span><select name="currency">${options([...new Set([st.currency, ...CURRENCIES])], st.currency)}</select></label>
           <label class="field"><span>Default split: ${esc(P('p1'))}’s %</span><input type="number" name="share" min="0" max="100" step="1" value="${esc(st.defaultShare)}"></label>
@@ -881,7 +907,7 @@ How to help:
     const bal = splitBalance();
     return {
       today: todayISO(), currency: st.currency, partners: { p1: P('p1'), p2: P('p2') }, asking_user: prefs.me,
-      monthly_salary: st.salary, default_split_p1_percent: st.defaultShare,
+      monthly_salary: st.salary, salary_credited: st.salaryDay ? `day ${st.salaryDay} of the previous month (counts for the next month)` : 'during the month', default_split_p1_percent: st.defaultShare,
       expense_categories: st.expenseCats, income_categories: st.incomeCats, monthly_budgets: st.budgets,
       last_3_months: months,
       budget_status: budgetStatus().map((b) => ({ category: b.cat, budget: b.budget, spent_this_month: r2(b.spent), percent_used: b.pct, left: r2(b.budget - b.spent) })),
@@ -1083,8 +1109,13 @@ How to help:
     let fields = '';
     if (t === 'expense' || t === 'income') {
       const cats = t === 'expense' ? st.expenseCats : st.incomeCats;
-      const sel = v.category && cats.includes(v.category) ? v.category : (v.category ? v.category : cats[0]);
+      const sel = v.category && (cats.includes(v.category) || edit) ? v.category : cats[0];
       fields += `<label class="field"><span>Category</span><select name="category">${options(cats.includes(sel) ? cats : [sel, ...cats], sel)}</select></label>`;
+      if (t === 'income') {
+        const dm = (v.date || todayISO()).slice(0, 7);
+        const fm = v.forMonth || (!edit && /salary/i.test(sel) ? salaryMonthFor(v.date || todayISO()) : dm);
+        fields += `<label class="field"><span>Counts for month <span class="hint">(e.g. salary credited on 30 Nov is for December)</span></span><select name="forMonth">${[addMonths(dm, -1), dm, addMonths(dm, 1)].map((x) => `<option value="${x}" ${x === fm ? 'selected' : ''}>${esc(monthLabel(x))}${x === dm ? ' (same as date)' : ''}</option>`).join('')}</select></label>`;
+      }
     }
     if (t === 'saving') {
       fields += `<label class="field"><span>Goal</span><select name="goalId"><option value="">General savings</option>${goals.map((g) => `<option value="${g.id}" ${g.id === v.goalId ? 'selected' : ''}>${esc(g.name)}</option>`).join('')}</select></label>
@@ -1202,7 +1233,7 @@ How to help:
       if (t.type === 'expense') {
         t.category = v.category;
         t.share = v.splitMode === 'p1' ? 100 : v.splitMode === 'p2' ? 0 : v.splitMode === 'custom' ? clamp(Math.round(+v.share || 0), 0, 100) : S().defaultShare;
-      } else if (t.type === 'income') t.category = v.category;
+      } else if (t.type === 'income') { t.category = v.category; if (v.forMonth && v.forMonth !== t.date.slice(0, 7)) t.forMonth = v.forMonth; }
       else if (t.type === 'saving') { t.goalId = v.goalId || ''; if (v.withdraw === 'on') t.withdraw = true; }
       else if (t.type === 'debtpay') { if (!v.debtId) return toast('Add a debt first'); t.debtId = v.debtId; }
       else if (t.type === 'settle') { if (t.by === 'joint') t.by = prefs.me; t.to = other(t.by); }
@@ -1267,7 +1298,7 @@ How to help:
     },
     profile(v) {
       prefs.me = v.me || prefs.me; savePrefs();
-      setSettings({ people: { p1: v.p1.trim(), p2: v.p2.trim() }, salary: { p1: r2(v.sal1), p2: r2(v.sal2) }, currency: v.currency, defaultShare: clamp(Math.round(+v.share || 50), 0, 100) });
+      setSettings({ people: { p1: v.p1.trim(), p2: v.p2.trim() }, salary: { p1: r2(v.sal1), p2: r2(v.sal2) }, salaryDay: clamp(Math.round(+v.salaryDay || 0), 0, 31), currency: v.currency, defaultShare: clamp(Math.round(+v.share || 50), 0, 100) });
       commit(); toast('Saved');
     },
     cats(v) {
@@ -1333,12 +1364,13 @@ How to help:
       toast('Entry deleted', { label: 'Undo', fn: () => { const { updatedAt, ...rest } = t; put('tx', rest); commit(); } });
     },
     addSalary: (el) => {
-      const p = el.dataset.p, m = ui.month;
-      const date = m === thisMonth() ? todayISO() : `${m}-01`;
+      const p = el.dataset.p, m = el.dataset.m || ui.month;
+      const date = salaryDateFor(m);
       const cat = S().incomeCats.find((c) => /salary/i.test(c)) || 'Salary';
       const t = { id: uid(), createdAt: Date.now(), type: 'income', amount: +S().salary[p], date, by: p, category: cat };
+      if (date.slice(0, 7) !== m) t.forMonth = m;
       put('tx', t); commit();
-      toast(`${P(p)}’s salary added`, { label: 'Undo', fn: () => { del('tx', t.id); commit(); } });
+      toast(`${P(p)}’s salary for ${monthLabel(m, true).split(' ')[0]} added`, { label: 'Undo', fn: () => { del('tx', t.id); commit(); } });
     },
     settle: () => { const b = splitBalance(); openTx({ type: 'settle', by: b > 0 ? 'p2' : 'p1', amount: Math.abs(b) }); },
     histType: (el) => { ui.histType = el.dataset.k; render(); },
