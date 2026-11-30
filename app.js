@@ -177,10 +177,20 @@
         const sh = shareOf(t); s.person.p1.share += a * sh / 100; s.person.p2.share += a * (100 - sh) / 100;
         if (pp) pp.paid += a;
       } else if (t.type === 'saving') { const v = t.withdraw ? -a : a; s.saving += v; if (pp) pp.saved += v; }
-      else if (t.type === 'debtpay') { s.debt += a; if (pp) pp.debt += a; }
+      else if (t.type === 'debtpay') { const c = debtPayCounted(t); s.debt += c; s.cardBill = (s.cardBill || 0) + (a - c); if (pp) pp.debt += c; }
     }
     s.left = s.income - s.expense - s.saving - s.debt;
     return s;
+  }
+  // A credit-card bill payment mostly covers purchases already counted as expenses when they were made,
+  // so only the part that pays off what was owed when the card was added counts as "debt paid".
+  function debtPayCounted(t) {
+    const d = byId('debts', t.debtId);
+    if (!d || d.kind !== 'card' || t.interest) return +t.amount || 0;
+    let opening = +d.amount || 0;
+    const pays = live('tx').filter((x) => x.type === 'debtpay' && x.debtId === d.id).sort((a, b) => a.date.localeCompare(b.date) || (a.createdAt || 0) - (b.createdAt || 0));
+    for (const x of pays) { const c = Math.min(opening, +x.amount || 0); opening -= c; if (x.id === t.id) return c; }
+    return 0;
   }
   // Positive => p2 owes p1. Negative => p1 owes p2.
   function splitBalance() {
@@ -293,7 +303,7 @@
     switch (t.type) {
       case 'income': return { ico: catEmoji(t.category), title: t.category || 'Income', cls: 'pos', amt: money(t.amount, true) };
       case 'saving': { const g = byId('goals', t.goalId); return { ico: t.withdraw ? '📤' : '🐷', title: `${t.withdraw ? 'Withdrew from' : 'Saved to'} ${g ? g.name : 'General savings'}`, cls: 'acc', amt: (t.withdraw ? '+' : '') + money(t.amount) }; }
-      case 'debtpay': { const d = byId('debts', t.debtId); return { ico: t.interest ? '💸' : '🏦', title: t.interest ? `Interest · ${d ? d.name : 'loan'}` : `Paid ${d ? d.name : 'debt'}`, cls: 'warn', amt: money(-t.amount) }; }
+      case 'debtpay': { const d = byId('debts', t.debtId); return { ico: t.interest ? '💸' : d && d.kind === 'card' ? '💳' : '🏦', title: t.interest ? `Interest · ${d ? d.name : 'loan'}` : d && d.kind === 'card' ? `${d.name} bill paid` : `Paid ${d ? d.name : 'debt'}`, cls: 'warn', amt: money(-t.amount) }; }
       case 'settle': return { ico: '🤝', title: `${P(t.by)} paid ${P(t.to || other(t.by))}`, cls: 'muted', amt: money(t.amount) };
       default: return { ico: catEmoji(t.category), title: t.category || 'Expense', cls: '', amt: money(-t.amount) };
     }
@@ -312,6 +322,7 @@
     if (t.type !== 'settle') bits.push(`<span class="tag ${t.by}">${esc(P(t.by))}</span>`);
     const sp = splitText(t); if (sp) bits.push(esc(sp));
     if (t.method) bits.push(esc(methodLabel(t.method)));
+    if (t.type === 'debtpay' && debtPayCounted(t) < +t.amount) bits.push('purchases already counted');
     if (t.forMonth && t.forMonth !== t.date.slice(0, 7)) bits.push(`<b>for ${esc(monthLabel(t.forMonth, true).split(' ')[0])}</b>`);
     if (t.note) bits.push(esc(t.note));
     return `<button class="row" data-act="editTx" data-id="${t.id}">
