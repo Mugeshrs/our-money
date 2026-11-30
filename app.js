@@ -1308,11 +1308,15 @@ How to help:
       setSettings({ expenseCats: exp, incomeCats: inc }); commit(); toast('Categories saved');
     },
     async sync(v) {
-      Object.assign(prefs.sync, { owner: v.owner.trim(), repo: v.repo.trim(), branch: v.branch.trim() || 'main', path: v.path.trim().replace(/^\/+/, '') || 'data.json', token: v.token.trim() });
+      let owner = v.owner.trim().replace(/^@/, ''), repo = v.repo.trim().replace(/\.git$/, '').replace(/\/+$/, '');
+      const m = repo.match(/(?:github\.com\/)?([^/\s]+)\/([^/\s]+)$/);
+      if (m) { if (!owner) owner = m[1]; repo = m[2]; }
+      Object.assign(prefs.sync, { owner, repo, branch: v.branch.trim() || 'main', path: v.path.trim().replace(/^\/+/, '') || 'data.json', token: v.token.replace(/\s+/g, '') });
       savePrefs();
       if (!syncConfigured()) return toast('Fill username, repo and token');
       const ok = await sync(true);
-      toast(ok ? 'Synced with GitHub ✔' : 'Sync failed — see status');
+      render();
+      toast(ok ? 'Synced with GitHub ✔' : `Sync failed: ${syncState.msg || 'check your internet connection'}`);
     },
     async joincode(v) {
       let c;
@@ -1506,9 +1510,9 @@ How to help:
   }
   async function ghError(r) {
     let msg = ''; try { msg = (await r.json()).message || ''; } catch { /* ignore */ }
-    if (r.status === 401) return 'Token is invalid or expired';
-    if (r.status === 403) return `No permission (token needs Contents: Read and write) ${msg}`;
-    if (r.status === 404) return 'Repo not found, or the token cannot access it';
+    if (r.status === 401) return 'the token is wrong or expired. Copy it again (it starts with github_pat_).';
+    if (r.status === 403) return `the token can’t write. Give it Contents: Read and write on ${prefs.sync.repo}. ${msg}`.trim();
+    if (r.status === 404) return `can’t find ${prefs.sync.owner}/${prefs.sync.repo}. Check the username and repo, and that the token has access to that repo.`;
     return `${r.status} ${msg}`;
   }
   const filePath = () => prefs.sync.path.split('/').map(encodeURIComponent).join('/');
