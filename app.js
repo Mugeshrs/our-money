@@ -1169,6 +1169,7 @@ How to help:
     view.innerHTML = onboarding ? onboardingView() : (VIEWS[ui.tab] || homeView)();
     $$('#tabbar [data-tab]').forEach((b) => b.classList.toggle('on', b.dataset.tab === ui.tab));
     window.scrollTo(0, y);
+    enhancePasswords(view);
     renderSyncPill();
   }
 
@@ -1177,6 +1178,7 @@ How to help:
   function openSheet(title, html, focusSel) {
     $('#sheetTitle').textContent = title;
     $('#sheetBody').innerHTML = html;
+    enhancePasswords($('#sheetBody'));
     const w = $('#sheet'); const wasHidden = w.hidden; w.hidden = false;
     document.body.style.overflow = 'hidden';
     if (focusSel && wasHidden) setTimeout(() => $(focusSel, w)?.focus(), 60);
@@ -1444,12 +1446,12 @@ How to help:
     },
     async login(v) {
       const owner = (v.owner || siteOwner()).trim();
-      const btn = $('form[data-form=login] button'); if (btn) { btn.disabled = true; btn.textContent = 'Checking…'; }
+      const btn = $('#sheet:not([hidden]) form[data-form=login] button') || $('form[data-form=login] button'); if (btn) { btn.disabled = true; btn.textContent = 'Checking…'; }
       try {
         await doLogin(owner, v.user, v.pass);
         const ok = await sync(true);
         if (!ok) throw new Error(`Logged in, but sync failed: ${syncState.msg || 'check your internet connection'}`);
-        ui.tab = 'home'; render(); toast(`Welcome back, ${P(prefs.me)} 👋`);
+        closeSheet(); ui.tab = 'home'; render(); toast(`Welcome back, ${P(prefs.me)} 👋`);
       } catch (e) {
         toast(e.message);
         if (btn) { btn.disabled = false; btn.textContent = 'Log in'; }
@@ -1507,7 +1509,7 @@ How to help:
   const csvCell = (s) => { s = String(s ?? ''); return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s; };
 
   const ACTS = {
-    tab: (el) => { ui.tab = el.dataset.tab; render(); window.scrollTo(0, 0); },
+    tab: (el) => { if (!$('#sheet').hidden) closeSheet(); ui.tab = el.dataset.tab; render(); window.scrollTo(0, 0); },
     month: (el) => { const d = +el.dataset.d; ui.month = d === 0 ? thisMonth() : addMonths(ui.month, d); render(); },
     add: () => openTx(),
     closeSheet: () => closeSheet(),
@@ -1607,6 +1609,12 @@ How to help:
       commit(); toast(`Added ${n} item${n === 1 ? '' : 's'}`);
     },
     syncNow: () => (syncConfigured() ? sync(true).then((ok) => toast(ok ? 'Synced ✔' : 'Sync failed')) : (ui.tab = 'settings', render(), toast('Set up GitHub sync to share data between phones'))),
+    userMenu: () => openUserMenu(),
+    togglePw: (el) => {
+      const inp = el.parentNode.querySelector('input'); const show = inp.type === 'password';
+      inp.type = show ? 'text' : 'password'; el.innerHTML = show ? EYE_OFF : EYE;
+      el.setAttribute('aria-label', show ? 'Hide password' : 'Show password'); inp.focus();
+    },
     logout: async () => {
       if (prefs.dirty && syncConfigured()) { toast('Saving your latest changes…'); await sync(true); }
       if (prefs.dirty && !confirm('Some changes haven’t reached GitHub yet and will be lost. Log out anyway?')) return;
@@ -1651,6 +1659,37 @@ How to help:
     el.querySelector('span').textContent = { local: 'Local only', ok: 'Synced', syncing: 'Syncing', error: 'Sync error', offline: 'Offline' }[st];
     el.title = syncStatusText();
     const t = $('#syncStatusText'); if (t) t.textContent = syncStatusText();
+    renderUserBtn();
+  }
+  // Top-right account button: avatar when logged in, "Log in" otherwise.
+  const EYE = '<svg viewBox="0 0 24 24"><path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF = '<svg viewBox="0 0 24 24"><path d="M3 3l18 18"/><path d="M10.6 5.1A10.8 10.8 0 0 1 12 5c6.4 0 10 7 10 7a17.7 17.7 0 0 1-3.2 4.2M6.6 6.6A17.6 17.6 0 0 0 2 12s3.6 7 10 7a10 10 0 0 0 5.4-1.6"/><path d="M9.9 9.9a3 3 0 0 0 4.2 4.2"/></svg>';
+  function enhancePasswords(rootEl) {
+    for (const inp of rootEl.querySelectorAll('input[type=password]:not([data-eye])')) {
+      inp.dataset.eye = '1';
+      const wrap = document.createElement('span'); wrap.className = 'pw-wrap';
+      inp.parentNode.insertBefore(wrap, inp); wrap.appendChild(inp);
+      const b = document.createElement('button'); b.type = 'button'; b.className = 'pw-eye'; b.dataset.act = 'togglePw';
+      b.setAttribute('aria-label', 'Show password'); b.innerHTML = EYE; wrap.appendChild(b);
+    }
+  }
+  function renderUserBtn() {
+    const b = $('#userBtn'); if (!b) return;
+    const inApp = S().setupDone, logged = syncConfigured() && inApp;
+    b.hidden = !inApp; // the welcome screen already shows the login form
+    b.classList.toggle('in', logged);
+    b.innerHTML = logged ? `<span class="avatar ${prefs.me}">${esc(initial(prefs.me))}</span><span class="nm">Log out</span>` : '<span>Log in</span>';
+    b.title = logged ? `${P(prefs.me)}${prefs.loginUser ? ` (${prefs.loginUser})` : ''}: account / log out` : 'Log in';
+  }
+  function openUserMenu() {
+    if (syncConfigured() && S().setupDone) {
+      openSheet('Account', `<div class="stack">
+        <div class="balance"><div class="avatars">${avatar(prefs.me)}</div><div class="who"><b>${esc(P(prefs.me))}</b><span class="muted small">${prefs.loginUser ? `Logged in as ${esc(prefs.loginUser)}` : 'Connected with a token'} · ${esc(syncStatusText())}</span></div></div>
+        <div class="btns"><button class="btn" data-act="tab" data-tab="settings">⚙️ Settings &amp; logins</button><button class="btn danger" data-act="logout">Log out</button></div>
+        <p class="small muted" style="margin:0">Logging out removes your data from this phone only. It stays safe on GitHub; log in again any time.</p></div>`);
+    } else {
+      openSheet('Log in', `<div class="stack">${loginCard()}<p class="small muted" style="margin:0">Entries already on this device will be merged with your shared data.</p></div>`, '[name=user]');
+    }
   }
   function setSync(state, msg) { syncState = { state, msg }; renderSyncPill(); }
   function b64enc(str) {
