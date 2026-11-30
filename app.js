@@ -72,7 +72,7 @@
     s.budgets = s.budgets && typeof s.budgets === 'object' ? s.budgets : {};
     s.alertAt = clamp(Math.round(+s.alertAt || 80), 50, 100);
     s.salaryDay = clamp(Math.round(+s.salaryDay || 0), 0, 31);
-    for (const k of ['budgetAdj', 'leftoverUsed']) s[k] = s[k] && typeof s[k] === 'object' ? s[k] : {};
+    for (const k of ['budgetAdj', 'leftoverUsed', 'logins']) s[k] = s[k] && typeof s[k] === 'object' ? s[k] : {};
     if (!Array.isArray(s.expenseCats) || !s.expenseCats.length) s.expenseCats = DEF_EXP.slice();
     if (!Array.isArray(s.incomeCats) || !s.incomeCats.length) s.incomeCats = DEF_INC.slice();
     const out = { version: 1, settings: s };
@@ -592,6 +592,8 @@
         <form class="form" data-form="joincode"><label class="field"><span>Or paste a setup code here</span><input type="text" name="code" autocomplete="off" spellcheck="false" placeholder="OM1…"></label><button class="btn">Use setup code</button></form>
       </section>
 
+      ${loginSettingsCard()}
+
       <div class="section-title">Budget alerts</div>
       <section class="card form">
         <p class="small muted" style="margin:0">You’re warned when a category reaches <b>${esc(st.alertAt)}%</b> of its budget and again when it goes over, whichever of you spent it. Set the budgets and the % in <b>Plan → Edit budgets</b>.</p>
@@ -618,6 +620,9 @@
   function onboardingView() {
     return `<div class="welcome stack">
       <div><h1>Welcome 👋</h1><p>Track every expense together, see what’s left of the salary each month, split shared costs, grow savings and close debts.</p></div>
+      ${loginCard()}
+      <details class="card more-ways"><summary><b>New here, or no login yet?</b> <span class="muted small">Start fresh, connect with a token, or use a setup code</span></summary>
+      <div class="stack" style="margin-top:12px">
       <form class="card form" data-form="onboard">
         <h3>Start fresh</h3>
         <div class="cols2">
@@ -649,8 +654,89 @@
         <div class="field"><span class="field-label">This phone is for</span>${pills('who', [['partner', 'The partner (code was made for me)'], ['same', 'The same person who made the code']], 'partner')}</div>
         <button class="btn block">Join &amp; sync</button>
       </form>
+      </div></details>
       <div class="note">Everything stays on this device until you connect your own private GitHub repo for syncing.</div>
     </div>`;
+  }
+
+  /* ---------- username & password login ----------
+     The sync details (token, repo, Claude key) are encrypted in the browser with a key derived from the
+     password (PBKDF2-SHA256, 600k rounds, AES-256-GCM) and stored as <hash-of-username>.json in your own
+     public repo "our-money-login". Only someone with the password can read it. */
+  const LOGIN_REPO = 'our-money-login';
+  const siteOwner = () => (location.hostname.endsWith('.github.io') ? location.hostname.split('.')[0] : '');
+  const bytesToB64 = (u8) => { let b = ''; for (let i = 0; i < u8.length; i += 0x8000) b += String.fromCharCode.apply(null, u8.subarray(i, i + 0x8000)); return btoa(b); };
+  const b64ToBytes = (b) => Uint8Array.from(atob(b), (c) => c.charCodeAt(0));
+  async function loginFile(owner, user) {
+    const d = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(`ourmoney:${owner.toLowerCase()}:${user.trim().toLowerCase()}`));
+    return [...new Uint8Array(d)].map((x) => x.toString(16).padStart(2, '0')).join('').slice(0, 40) + '.json';
+  }
+  async function loginKey(pass, salt, iter) {
+    const base = await crypto.subtle.importKey('raw', new TextEncoder().encode(pass), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  }
+  async function sealLogin(pass, payload) {
+    const salt = crypto.getRandomValues(new Uint8Array(16)), iv = crypto.getRandomValues(new Uint8Array(12)), iter = 600000;
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await loginKey(pass, salt, iter), new TextEncoder().encode(JSON.stringify(payload)));
+    return { v: 1, kdf: 'PBKDF2-SHA256', iter, salt: bytesToB64(salt), iv: bytesToB64(iv), ct: bytesToB64(new Uint8Array(ct)) };
+  }
+  async function openLogin(vault, pass) {
+    const key = await loginKey(pass, b64ToBytes(vault.salt), vault.iter);
+    const pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: b64ToBytes(vault.iv) }, key, b64ToBytes(vault.ct));
+    return JSON.parse(new TextDecoder().decode(pt));
+  }
+  const loginUrl = (owner, file) => `https://api.github.com/repos/${encodeURIComponent(owner)}/${LOGIN_REPO}/contents/${file}`;
+  async function saveLogin(who, user, pass) {
+    const s = prefs.sync, file = await loginFile(s.owner, user);
+    const payload = { o: s.owner, r: s.repo, b: s.branch, p: s.path, t: s.token, me: who, k: prefs.aiKey || '' };
+    const vault = await sealLogin(pass, payload);
+    const headers = { Accept: 'application/vnd.github+json', Authorization: `Bearer ${s.token}`, 'X-GitHub-Api-Version': '2022-11-28' };
+    const cur = await fetch(loginUrl(s.owner, file), { headers, cache: 'no-store' });
+    const sha = cur.ok ? (await cur.json()).sha : undefined;
+    if (!cur.ok && cur.status !== 404) throw new Error(cur.status === 401 ? 'the sync token is not valid' : `can’t open ${s.owner}/${LOGIN_REPO} (${cur.status})`);
+    const r = await fetch(loginUrl(s.owner, file), { method: 'PUT', headers: { ...headers, 'Content-Type': 'application/json' }, body: JSON.stringify({ message: 'Update login', content: b64enc(JSON.stringify(vault)), ...(sha ? { sha } : {}) }) });
+    if (r.status === 404 || r.status === 403) throw new Error(`the token can’t write to ${s.owner}/${LOGIN_REPO}. Create that public repo and add it to the token with Contents: Read and write.`);
+    if (!r.ok) throw new Error(`GitHub error ${r.status}`);
+  }
+  async function doLogin(owner, user, pass) {
+    const r = await fetch(loginUrl(owner, await loginFile(owner, user)), { headers: { Accept: 'application/vnd.github+json' }, cache: 'no-store' });
+    if (r.status === 404) throw new Error('Wrong username or password');
+    if (r.status === 403 || r.status === 429) throw new Error('GitHub is busy, try again in a few minutes');
+    if (!r.ok) throw new Error(`Could not reach GitHub (${r.status})`);
+    let c;
+    try { c = await openLogin(JSON.parse(b64dec((await r.json()).content)), pass); } catch { throw new Error('Wrong username or password'); }
+    Object.assign(prefs.sync, { owner: c.o, repo: c.r, branch: c.b || 'main', path: c.p || 'data.json', token: c.t });
+    prefs.me = c.me || 'p1'; if (c.k) prefs.aiKey = c.k;
+    prefs.loginUser = user.trim();
+    savePrefs();
+  }
+  function loginCard() {
+    const owner = siteOwner();
+    return `<form class="card form" data-form="login">
+        <h3>Log in</h3>
+        ${owner ? '' : `<label class="field"><span>GitHub account <span class="hint">(owner of ${LOGIN_REPO})</span></span><input type="text" name="owner" required autocapitalize="off" spellcheck="false"></label>`}
+        <label class="field"><span>Username</span><input type="text" name="user" required autocomplete="username" autocapitalize="off" spellcheck="false"></label>
+        <label class="field"><span>Password</span><input type="password" name="pass" required autocomplete="current-password"></label>
+        <button class="btn primary block">Log in</button>
+        <p class="small muted" style="margin:0">This phone remembers you until you log out (Settings).</p>
+      </form>`;
+  }
+  function loginSettingsCard() {
+    if (!syncConfigured()) return '';
+    const logins = S().logins || {};
+    return `<div class="section-title">Username &amp; password login</div>
+      <form class="card form" data-form="setLogin">
+        <p class="small muted" style="margin:0">Make a login for each of you, so a new phone needs only a username and password (no token). Current: ${PEOPLE.map((p) => `${esc(P(p))}: <b>${logins[p] ? esc(logins[p]) : 'none'}</b>`).join(' · ')}</p>
+        <div class="field"><span class="field-label">Login for</span>${pills('who', whoItems(false), prefs.me)}</div>
+        <label class="field"><span>Username</span><input type="text" name="user" required minlength="3" maxlength="40" autocomplete="username" autocapitalize="off" spellcheck="false"></label>
+        <div class="cols2">
+          <label class="field"><span>Password <span class="hint">(min 10 characters)</span></span><input type="password" name="pass" required minlength="10" autocomplete="new-password"></label>
+          <label class="field"><span>Confirm password</span><input type="password" name="pass2" required minlength="10" autocomplete="new-password"></label>
+        </div>
+        <div class="note">Your sync token is locked with this password and saved, encrypted, in your public repo <code>${esc(prefs.sync.owner)}/${LOGIN_REPO}</code>. Use a strong password that you don’t use anywhere else. If you change the token or Claude key later, save the logins again.</div>
+        <button class="btn primary">Save login</button>
+      </form>
+      <section class="card form"><div class="btns"><span class="small muted" style="flex:1">${prefs.loginUser ? `Logged in as <b>${esc(prefs.loginUser)}</b> on this phone.` : 'This phone is connected.'}</span><button type="button" class="btn danger" data-act="logout">Log out of this phone</button></div></section>`;
   }
 
   /* ---------- charts (inline SVG, no libraries) ---------- */
@@ -1356,6 +1442,34 @@ How to help:
       else toast(ok ? 'Joined and synced ✔' : 'Could not sync — check the code');
       ui.tab = 'home'; render();
     },
+    async login(v) {
+      const owner = (v.owner || siteOwner()).trim();
+      const btn = $('form[data-form=login] button'); if (btn) { btn.disabled = true; btn.textContent = 'Checking…'; }
+      try {
+        await doLogin(owner, v.user, v.pass);
+        const ok = await sync(true);
+        if (!ok) throw new Error(`Logged in, but sync failed: ${syncState.msg || 'check your internet connection'}`);
+        ui.tab = 'home'; render(); toast(`Welcome back, ${P(prefs.me)} 👋`);
+      } catch (e) {
+        toast(e.message);
+        if (btn) { btn.disabled = false; btn.textContent = 'Log in'; }
+      }
+    },
+    async setLogin(v) {
+      if (v.pass !== v.pass2) return toast('The passwords don’t match');
+      if (v.pass.length < 10) return toast('Use at least 10 characters');
+      const user = v.user.trim();
+      if (!/^[\w.@-]{3,40}$/.test(user)) return toast('Username: letters, numbers, . _ - @ only');
+      const other = Object.entries(S().logins || {}).find(([p, u]) => p !== v.who && u && u.toLowerCase() === user.toLowerCase());
+      if (other) return toast('That username is already used by your partner');
+      const btn = $('form[data-form=setLogin] button.primary'); if (btn) { btn.disabled = true; btn.textContent = 'Saving…'; }
+      try {
+        await saveLogin(v.who, user, v.pass);
+        setSettings({ logins: { ...(S().logins || {}), [v.who]: user } }); commit();
+        if (v.who === prefs.me) { prefs.loginUser = user; savePrefs(); }
+        toast(`Login saved for ${P(v.who)} ✔`);
+      } catch (e) { toast('Could not save login: ' + e.message); if (btn) { btn.disabled = false; btn.textContent = 'Save login'; } }
+    },
     async connect(v) {
       let owner = v.owner.trim().replace(/^@/, ''), repo = v.repo.trim().replace(/\.git$/, '').replace(/\/+$/, '');
       const m = repo.match(/(?:github\.com\/)?([^/\s]+)\/([^/\s]+)$/);
@@ -1493,6 +1607,12 @@ How to help:
       commit(); toast(`Added ${n} item${n === 1 ? '' : 's'}`);
     },
     syncNow: () => (syncConfigured() ? sync(true).then((ok) => toast(ok ? 'Synced ✔' : 'Sync failed')) : (ui.tab = 'settings', render(), toast('Set up GitHub sync to share data between phones'))),
+    logout: async () => {
+      if (prefs.dirty && syncConfigured()) { toast('Saving your latest changes…'); await sync(true); }
+      if (prefs.dirty && !confirm('Some changes haven’t reached GitHub yet and will be lost. Log out anyway?')) return;
+      if (!confirm('Log out of this phone? Your data stays safe on GitHub; log in again any time.')) return;
+      localStorage.removeItem(K_DB); localStorage.removeItem(K_PREFS); location.reload();
+    },
     disconnect: () => { if (!confirm('Stop syncing on this device? Your data stays here.')) return; prefs.sync.token = ''; savePrefs(); syncState = { state: 'local' }; render(); },
     copySetup: async () => {
       const s = prefs.sync;

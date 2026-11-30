@@ -80,6 +80,14 @@ git push -u origin main
 
 Putting `<username>@` in the remote URL makes Git Credential Manager ask for and remember the **personal** account's login, so it won't reuse the work account's saved login.
 
+### 7. Username & password login (optional, recommended)
+1. Create a **public** repo `our-money-login` (tick *Add a README*). It will only hold encrypted login files.
+2. Edit the token (step 3): add `our-money-login` to its repositories (Contents: Read and write stays).
+3. In the app: Settings → *Username & password login*. Make a login for each of you (password 10+ characters).
+4. On any new phone: open the app → **Log in** with that username and password. The phone remembers you until *Log out*.
+
+The sync token and Claude key are encrypted in the browser with your password (PBKDF2-SHA256, 600,000 rounds, AES-256-GCM) before being saved. The file names are hashes, so usernames aren't visible. Because the files are public, use a strong password you don't use elsewhere.
+
 ## Good to know
 - **Backups**: the private repo keeps every version (each save is a commit). Settings → *Download backup* also saves a JSON file.
 - **Token expired?** Make a new one (step 3), paste it in Settings on one phone, and send your wife a fresh setup code.

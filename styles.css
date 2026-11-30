@@ -392,3 +392,8 @@ svg.trend { width: 100%; height: auto; display: block; overflow: visible; }
 .legend.dark span { color: var(--muted); }
 .card.leftover { border-color: color-mix(in srgb, var(--pos) 45%, var(--line)); background: color-mix(in srgb, var(--pos) 6%, var(--surface)); }
 .trend .tval { font-size: 10px; font-weight: 600; fill: var(--text); }
+.more-ways summary { cursor: pointer; list-style: none; display: grid; gap: 2px; }
+.more-ways summary::-webkit-details-marker { display: none; }
+.more-ways summary::after { content: "Show options ▾"; font-size: 13px; color: var(--accent); margin-top: 4px; }
+.more-ways[open] summary::after { content: "Hide ▴"; }
+.more-ways > .stack > .card { box-shadow: none; border: 1px solid var(--line); }
