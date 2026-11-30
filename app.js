@@ -120,7 +120,7 @@
     db.settings = Object.assign({}, db.settings, patch);
     db.settings.updatedAt = Math.max(Date.now(), (db.settings.updatedAt || 0) + 1);
   }
-  function commit() { persist(); prefs.dirty = true; savePrefs(); render(); queueSync(); checkBudgets(); }
+  function commit() { persist(); prefs.dirty = true; savePrefs(); render(); queueSync(); checkBudgets(); checkDues(); }
 
   const S = () => db.settings;
   const P = (p) => (p === 'joint' ? 'Joint' : (S().people[p] || (p === 'p1' ? 'Partner 1' : 'Partner 2')));
@@ -206,17 +206,67 @@
     }
     return s;
   }
+  // Interest payments (t.interest) don't reduce what's owed; principal payments do.
   function debtStats(d) {
-    let paid = 0; const by = { p1: 0, p2: 0, joint: 0 };
-    for (const t of live('tx')) if (t.type === 'debtpay' && t.debtId === d.id) { paid += +t.amount; by[t.by] = (by[t.by] || 0) + +t.amount; }
-    return { paid: r2(paid), remaining: r2(Math.max(0, (+d.amount || 0) - paid)), by };
+    let paid = 0, interest = 0; const by = { p1: 0, p2: 0, joint: 0 };
+    for (const t of live('tx')) {
+      if (t.type !== 'debtpay' || t.debtId !== d.id) continue;
+      if (t.interest) { interest += +t.amount; continue; }
+      paid += +t.amount; by[t.by] = (by[t.by] || 0) + +t.amount;
+    }
+    let charged = 0;
+    if (d.kind === 'card') for (const t of live('tx')) if (t.type === 'expense' && t.method === 'card:' + d.id) charged += +t.amount;
+    return { paid: r2(paid), interest: r2(interest), charged: r2(charged), remaining: r2(Math.max(0, (+d.amount || 0) + charged - paid)), by };
   }
+  // Payment methods for an expense: cash, UPI, bank, or one of your credit cards (card:<debtId>).
+  const cards = () => live('debts').filter((d) => d.kind === 'card' && !d.closed);
+  function methodItems() { return [['cash', '💵 Cash'], ['upi', '📱 UPI'], ...cards().map((c) => [`card:${c.id}`, `💳 ${c.name}`]), ['debit', '🏧 Debit card'], ['bank', '🏦 Bank']]; }
+  function methodLabel(m) {
+    if (!m) return '';
+    if (m.startsWith('card:')) { const c = byId('debts', m.slice(5)); return `💳 ${c ? c.name : 'Credit card'}`; }
+    return { cash: '💵 Cash', upi: '📱 UPI', debit: '🏧 Debit card', bank: '🏦 Bank' }[m] || m;
+  }
+  // Credit card bill: due on d.dueDay each month. Paid if a payment was recorded in the 25 days before it.
+  function cardDue(d) {
+    if (d.kind !== 'card' || d.closed || !d.dueDay) return null;
+    const pays = live('tx').filter((t) => t.type === 'debtpay' && t.debtId === d.id).map((t) => t.date);
+    const dueIn = (m) => `${m}-${pad(Math.min(d.dueDay, daysInMonth(m)))}`;
+    const paidFor = (due) => pays.some((x) => daysUntil(x) >= daysUntil(due) - 25); // paid in the 25 days before (or any time after)
+    const thisDue = dueIn(thisMonth()), owed = debtStats(d).remaining;
+    if (todayISO() > thisDue && thisDue >= (d.createdOn || '') && !paidFor(thisDue) && owed > 0) return { nd: thisDue, owed, overdue: true };
+    const nd = todayISO() <= thisDue && !paidFor(thisDue) ? thisDue : dueIn(addMonths(thisMonth(), 1));
+    return { nd, owed, overdue: false };
+  }
+  const isInterestOnly = (d) => d && d.repay === 'interest';
+  const monthsBetween = (a, b) => { const [ay, am] = a.split('-').map(Number), [by, bm] = b.split('-').map(Number); return (by - ay) * 12 + (bm - am); };
+  function addMonthsDate(iso, n) { const m = addMonths(iso.slice(0, 7), n), d = Math.min(+iso.slice(8, 10), daysInMonth(m)); return `${m}-${pad(d)}`; }
+  const daysUntil = (iso) => Math.round((new Date(iso + 'T00:00:00') - new Date(todayISO() + 'T00:00:00')) / 86400000);
+  // Interest for one period on the principal still owed (simple interest, as gold loans charge).
+  function interestDue(d) {
+    const rate = +d.rate || 0, every = +d.every || 1, princ = debtStats(d).remaining;
+    return Math.round(princ * rate / 100 * (d.rateUnit === 'month' ? every : every / 12));
+  }
+  function dueDates(d, upto = 600) { const out = []; for (let k = 1; k <= upto; k++) out.push(addMonthsDate(d.startDate, k * (+d.every || 1))); return out; }
+  // First due date whose interest hasn't been paid yet.
+  function nextDue(d) {
+    if (!isInterestOnly(d) || !d.startDate || d.closed) return '';
+    const paid = new Set(live('tx').filter((t) => t.type === 'debtpay' && t.debtId === d.id && t.interest && t.period).map((t) => t.period));
+    for (const due of dueDates(d, 400)) if (!paid.has(due)) return due;
+    return '';
+  }
+  const dateLabelLong = (iso) => new Date(iso + 'T00:00:00').toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric' });
+  const planAmount = (p) => { const d = p.interest || p.card ? byId('debts', p.debtId) : null; return d ? (p.card ? debtStats(d).remaining : interestDue(d)) : +p.amount || 0; };
   function plansFor(m) {
     return live('plans')
-      .filter((p) => (p.recurring ? (p.startMonth || '0000-00') <= m && (!p.endMonth || m <= p.endMonth) : p.month === m))
+      .filter((p) => (p.recurring ? (p.startMonth || '0000-00') <= m && (!p.endMonth || m <= p.endMonth) && (!(p.every > 1) || monthsBetween(p.startMonth, m) % p.every === 0) : p.month === m))
       .sort((a, b) => (a.dueDay || 99) - (b.dueDay || 99) || String(a.title).localeCompare(b.title));
   }
-  const planDoneTx = (p, m) => { const id = p.done && p.done[m]; return id ? byId('tx', id) : undefined; };
+  const planDoneTx = (p, m) => {
+    const id = p.done && p.done[m]; const t = id ? byId('tx', id) : undefined;
+    if (t || !(p.interest || p.card)) return t;
+    if (p.card) return live('tx').find((x) => x.type === 'debtpay' && x.debtId === p.debtId && monthOf(x) === m); // bill paid from the card's button
+    return live('tx').find((x) => x.type === 'debtpay' && x.interest && x.debtId === p.debtId && (x.period || '').startsWith(m)); // paid from the loan card
+  };
 
   /* ---------- rendering helpers ---------- */
   const ICON = {
@@ -238,7 +288,7 @@
     switch (t.type) {
       case 'income': return { ico: catEmoji(t.category), title: t.category || 'Income', cls: 'pos', amt: money(t.amount, true) };
       case 'saving': { const g = byId('goals', t.goalId); return { ico: t.withdraw ? '📤' : '🐷', title: `${t.withdraw ? 'Withdrew from' : 'Saved to'} ${g ? g.name : 'General savings'}`, cls: 'acc', amt: (t.withdraw ? '+' : '') + money(t.amount) }; }
-      case 'debtpay': { const d = byId('debts', t.debtId); return { ico: '🏦', title: `Paid ${d ? d.name : 'debt'}`, cls: 'warn', amt: money(-t.amount) }; }
+      case 'debtpay': { const d = byId('debts', t.debtId); return { ico: t.interest ? '💸' : '🏦', title: t.interest ? `Interest · ${d ? d.name : 'loan'}` : `Paid ${d ? d.name : 'debt'}`, cls: 'warn', amt: money(-t.amount) }; }
       case 'settle': return { ico: '🤝', title: `${P(t.by)} paid ${P(t.to || other(t.by))}`, cls: 'muted', amt: money(t.amount) };
       default: return { ico: catEmoji(t.category), title: t.category || 'Expense', cls: '', amt: money(-t.amount) };
     }
@@ -256,6 +306,7 @@
     if (showDate) bits.push(dateLabel(t.date));
     if (t.type !== 'settle') bits.push(`<span class="tag ${t.by}">${esc(P(t.by))}</span>`);
     const sp = splitText(t); if (sp) bits.push(esc(sp));
+    if (t.method) bits.push(esc(methodLabel(t.method)));
     if (t.forMonth && t.forMonth !== t.date.slice(0, 7)) bits.push(`<b>for ${esc(monthLabel(t.forMonth, true).split(' ')[0])}</b>`);
     if (t.note) bits.push(esc(t.note));
     return `<button class="row" data-act="editTx" data-id="${t.id}">
@@ -277,7 +328,7 @@
     const total = Math.max(s.income, s.expense + Math.max(0, s.saving) + s.debt);
     return `${monthBar()}<div class="stack">
       ${salaryPrompts(m)}
-      ${isNow ? leftoverCard() + budgetWatchCard() : ''}
+      ${isNow ? leftoverCard() + dueSoonCard() + budgetWatchCard() : ''}
       ${aiKey() && isNow ? `<form class="ask-bar" data-form="aiAsk"><span>✨</span><input type="text" name="q" placeholder="Ask Claude or plan something…" autocomplete="off"><button class="btn sm primary">Ask</button></form>` : ''}
       <section class="card hero">
         <div class="label">${s.income ? 'Left this month' : 'Spent this month'}</div>
@@ -307,8 +358,9 @@
     }
     const out = [];
     const all = live('tx'), first = all.length ? all.reduce((a, t) => (monthOf(t) < a ? monthOf(t) : a), '9999-99') : thisMonth();
+    const firstDate = all.length ? all.reduce((a, t) => (t.date < a ? t.date : a), '9999-99-99') : todayISO();
     for (const mm of months) for (const p of PEOPLE) {
-      if (mm < first) continue; // no reminders for months before you started
+      if (mm < first || salaryDateFor(mm) < firstDate) continue; // no reminders for salaries paid before you started
       const amt = +S().salary[p] || 0;
       if (!amt) continue;
       const got = txIn(mm).some((t) => t.type === 'income' && t.by === p && /salary/i.test(t.category || ''));
@@ -425,18 +477,18 @@
   function planRow(p, m) {
     const t = planDoneTx(p, m);
     const what = p.kind === 'saving' ? (byId('goals', p.goalId)?.name || 'Savings') : p.kind === 'debtpay' ? (byId('debts', p.debtId)?.name || 'Debt') : p.category || TYPE_LABEL[p.kind];
-    const meta = [p.dueDay ? `due ${ordinal(p.dueDay)}` : '', what, p.recurring ? 'monthly' : 'this month only', t ? `paid ${money(t.amount)}` : ''].filter(Boolean).map(esc).join(' · ');
+    const meta = [p.dueDay ? `due ${ordinal(p.dueDay)}` : '', what, p.recurring ? (p.every > 1 ? `every ${p.every} months` : 'monthly') : 'this month only', t ? `paid ${money(t.amount)}` : ''].filter(Boolean).map(esc).join(' · ');
     return `<div class="row ${t ? 'done' : ''}">
       <button class="check ${t ? 'on' : ''}" data-act="${t ? 'planUndo' : 'planDo'}" data-id="${p.id}" aria-label="${t ? 'Mark not done' : 'Mark done'}">${ICON.check}</button>
       <div class="main" role="button" tabindex="0" style="cursor:pointer" data-act="editPlan" data-id="${p.id}">
         <div class="title">${esc(p.title)}</div><div class="meta">${meta}</div></div>
-      <div class="amt ${p.kind === 'income' ? 'pos' : ''}">${money(p.amount)}</div>
+      <div class="amt ${p.kind === 'income' ? 'pos' : ''}">${money(t ? t.amount : planAmount(p))}</div>
     </div>`;
   }
   function planView() {
     const m = ui.month, s = monthStats(m), st = S(), list = plansFor(m);
     const salaries = (+st.salary.p1 || 0) + (+st.salary.p2 || 0);
-    const sum = (k) => list.filter((p) => p.kind === k).reduce((a, p) => a + (+p.amount || 0), 0);
+    const sum = (k) => list.filter((p) => p.kind === k).reduce((a, p) => a + planAmount(p), 0);
     const expIncome = salaries + sum('income');
     const bm = budgetsFor(m), adj = st.budgetAdj[m] || {};
     const budgetTotal = Object.values(bm).reduce((a, b) => a + (+b || 0), 0);
@@ -520,19 +572,43 @@
   }
   function debtCard(d) {
     const s = debtStats(d), amt = +d.amount || 0;
-    const months = d.emi > 0 && s.remaining > 0 ? Math.ceil(s.remaining / d.emi) : 0;
-    const kind = { loan: 'Loan', card: 'Credit card', personal: 'Borrowed from someone', other: 'Other' }[d.kind] || 'Debt';
-    return `<section class="card item ${d.closed ? 'closed' : ''}">
-      <div class="card-head" style="margin:0"><h3>🏦 ${esc(d.name)}</h3><button class="link" data-act="editDebt" data-id="${d.id}">Edit</button></div>
-      <div class="small muted">${esc(kind)} · ${esc(P(d.owner || 'joint'))}${d.rate ? ` · ${esc(d.rate)}% interest` : ''}${d.dueDay ? ` · due ${ordinal(d.dueDay)}` : ''}</div>
+    const kind = { loan: 'Loan', gold: 'Gold loan', card: 'Credit card', personal: 'Borrowed from someone', other: 'Other' }[d.kind] || 'Debt';
+    const actions = d.closed ? `<button class="btn sm" data-act="reopenDebt" data-id="${d.id}">Reopen</button>`
+      : isInterestOnly(d)
+        ? `<button class="btn sm primary" data-act="payDebt" data-id="${d.id}">Pay interest</button><button class="btn sm" data-act="payPrincipal" data-id="${d.id}">Pay principal</button><button class="btn sm" data-act="closeDebt" data-id="${d.id}">Close</button>`
+        : d.kind === 'card'
+          ? `<button class="btn sm primary" data-act="payDebt" data-id="${d.id}">Pay bill</button><button class="btn sm" data-act="closeDebt" data-id="${d.id}">Close card</button>`
+          : `<button class="btn sm primary" data-act="payDebt" data-id="${d.id}">Record payment</button><button class="btn sm" data-act="closeDebt" data-id="${d.id}">Close debt</button>`;
+    let body;
+    if (isInterestOnly(d)) {
+      const nd = nextDue(d), due = interestDue(d), days = nd ? daysUntil(nd) : 0, every = +d.every || 1;
+      const rateTxt = d.rate ? `${d.rate}% a ${d.rateUnit === 'month' ? 'month' : 'year'}` : 'no rate set';
+      const when = !nd ? '' : days < 0 ? `<span class="neg"><b>Overdue by ${-days} day${days === -1 ? '' : 's'}</b></span>` : days === 0 ? '<b class="warn">Due today</b>' : `in ${days} day${days === 1 ? '' : 's'}`;
+      body = `<div class="small muted">${esc(kind)} · Interest only · every ${every === 1 ? 'month' : `${every} months`} · ${esc(rateTxt)} · ${esc(P(d.owner || 'joint'))}</div>
+      <div class="figs"><b class="${s.remaining ? 'neg' : 'pos'}">${money(s.remaining)}</b><span class="muted small">principal ${s.paid ? `left of ${money(amt)}` : 'owed'}</span></div>
+      ${s.paid ? bar(s.paid, amt) : ''}
+      ${nd && !d.closed ? `<div class="due-box ${days < 0 ? 'over' : days <= 7 ? 'soon' : ''}"><div><span class="muted small">Next interest</span><b>${money(due)}</b></div><div style="text-align:right"><span class="muted small">Due ${esc(dateLabelLong(nd))}</span><div class="small">${when}</div></div></div>` : ''}
+      <div class="small muted" style="margin-top:6px">${due && every > 1 ? `Set aside ${money(Math.ceil(due / every))} a month · ` : ''}Interest paid so far ${money(s.interest)}${d.endDate ? ` · loan ends ${esc(dateLabelLong(d.endDate))}` : ''}${d.closed ? ` · closed ${esc(d.closedOn || '')}` : ''}</div>`;
+    } else if (d.kind === 'card') {
+      const cd = cardDue(d), days = cd ? daysUntil(cd.nd) : 0;
+      const monthSpend = txIn(thisMonth()).filter((t) => t.type === 'expense' && t.method === 'card:' + d.id).reduce((a, t) => a + +t.amount, 0);
+      body = `<div class="small muted">Credit card · ${esc(P(d.owner || 'joint'))}${d.dueDay ? ` · bill due on the ${ordinal(d.dueDay)}` : ''}${d.limit ? ` · limit ${money(d.limit)}` : ''}</div>
+      <div class="figs"><b class="${s.remaining ? 'neg' : 'pos'}">${money(s.remaining)}</b><span class="muted small">to pay${d.limit ? ` · ${pct(s.remaining, d.limit)}% of limit used` : ''}</span></div>
+      ${d.limit ? bar(s.remaining, d.limit, s.remaining > d.limit * 0.8 ? 'over' : '') : ''}
+      ${cd && s.remaining > 0 ? `<div class="due-box ${cd.overdue ? 'over' : days <= 3 ? 'soon' : ''}"><div><span class="muted small">Bill to pay</span><b>${money(s.remaining)}</b></div><div style="text-align:right"><span class="muted small">Due ${esc(dateLabelLong(cd.nd))}</span><div class="small">${cd.overdue ? `<b class="neg">Overdue by ${-days} day${days === -1 ? '' : 's'}</b>` : days === 0 ? '<b class="warn">Due today</b>' : `in ${days} day${days === 1 ? '' : 's'}`}</div></div></div>` : ''}
+      <div class="small muted" style="margin-top:6px">Spent on this card in ${esc(monthLabel(thisMonth(), true).split(' ')[0])}: ${money(monthSpend)} · paid so far ${money(s.paid)}</div>`;
+    } else {
+      const months = d.emi > 0 && s.remaining > 0 ? Math.ceil(s.remaining / d.emi) : 0;
+      body = `<div class="small muted">${esc(kind)} · ${esc(P(d.owner || 'joint'))}${d.rate ? ` · ${esc(d.rate)}% interest` : ''}${d.dueDay ? ` · due ${ordinal(d.dueDay)}` : ''}</div>
       <div class="figs"><b class="${s.remaining ? 'neg' : 'pos'}">${money(s.remaining)}</b><span class="muted small">left of ${money(amt)} · ${pct(s.paid, amt)}% paid</span></div>
       ${bar(s.paid, amt)}
-      <div class="small muted" style="margin-top:6px">${d.emi ? `EMI ${money(d.emi)}` : ''}${months ? ` · about ${months} month${months > 1 ? 's' : ''} to close` : ''}${d.closed ? ` · closed ${esc(d.closedOn || '')}` : ''}</div>
+      <div class="small muted" style="margin-top:6px">${d.emi ? `EMI ${money(d.emi)}` : ''}${months ? ` · about ${months} month${months > 1 ? 's' : ''} to close` : ''}${d.closed ? ` · closed ${esc(d.closedOn || '')}` : ''}</div>`;
+    }
+    return `<section class="card item ${d.closed ? 'closed' : ''}">
+      <div class="card-head" style="margin:0"><h3>${d.kind === 'gold' ? '💰' : d.kind === 'card' ? '💳' : '🏦'} ${esc(d.name)}</h3><button class="link" data-act="editDebt" data-id="${d.id}">Edit</button></div>
+      ${body}
       ${d.note ? `<div class="small" style="margin-top:4px">${esc(d.note)}</div>` : ''}
-      <div class="actions">
-        ${d.closed ? `<button class="btn sm" data-act="reopenDebt" data-id="${d.id}">Reopen</button>`
-          : `<button class="btn sm primary" data-act="payDebt" data-id="${d.id}">Record payment</button><button class="btn sm" data-act="closeDebt" data-id="${d.id}">Close debt</button>`}
-      </div>
+      <div class="actions">${actions}</div>
     </section>`;
   }
 
@@ -764,29 +840,37 @@
     return a >= 1e6 ? f(a / 1e6, 'M') : a >= 1e3 ? f(a / 1e3, 'k') : f(a, '');
   };
   function trendCard(m) {
-    const months = Array.from({ length: 6 }, (_, i) => addMonths(m, i - 5));
+    const all = live('tx');
+    if (!all.length) return '';
+    const firstM = all.reduce((a, t) => (monthOf(t) < a ? monthOf(t) : a), '9999-99');
+    let from = addMonths(m, -5); if (firstM > from) from = firstM;
+    if (from > m) return '';
+    const months = []; for (let x = from; x <= m; x = addMonths(x, 1)) months.push(x);
     const data = months.map((x) => { const s = monthStats(x); return { m: x, inc: s.income, exp: s.expense, sav: Math.max(0, s.saving) + s.debt }; });
-    const max = Math.max(1, ...data.flatMap((d) => [d.inc, d.exp, d.sav]));
-    if (!data.some((d) => d.inc || d.exp || d.sav)) return '';
-    const W = 340, H = 230, base = 200, top = 26, gw = W / 6, bw = Math.min(16, (gw - 10) / 3);
+    // Scale against the usual monthly income too, so a small amount looks small.
+    const salaries = (+S().salary.p1 || 0) + (+S().salary.p2 || 0);
+    const max = Math.max(1, salaries, ...data.flatMap((d) => [d.inc, d.exp, d.sav]));
+    const W = 340, H = 170, base = 140, top = 22, n = months.length;
+    const gw = Math.min(W / n, 64), x0all = (W - gw * n) / 2, bw = Math.min(12, (gw - 12) / 3);
     const y = (v) => base - (v / max) * (base - top);
     const series = [['inc', 'var(--pos)', 'Income'], ['exp', 'var(--neg)', 'Spent'], ['sav', 'var(--accent)', 'Saved & debt paid']];
     const bars = data.map((d, i) => {
-      const cx = gw * i + gw / 2, x0 = cx - (bw * 3 + 4) / 2;
+      const gx = x0all + gw * i, cx = gx + gw / 2, x0 = cx - (bw * 3 + 4) / 2;
       return `<g class="tgroup${d.m === m ? ' cur' : ''}" data-act="goMonth" data-m="${d.m}">
-        <rect x="${gw * i + 2}" y="0" width="${gw - 4}" height="${H}" rx="8" class="thit"/>
+        <rect x="${(gx + 2).toFixed(1)}" y="0" width="${(gw - 4).toFixed(1)}" height="${H}" rx="8" class="thit"/>
         ${series.map(([k, c], j) => { const v = d[k]; const h = Math.max(base - y(v), v ? 2 : 0); return `<rect x="${(x0 + j * (bw + 2)).toFixed(1)}" y="${(base - h).toFixed(1)}" width="${bw.toFixed(1)}" height="${h.toFixed(1)}" rx="3" fill="${c}"><title>${monthLabel(d.m, true)} · ${series[j][2]}: ${money(v)}</title></rect>`; }).join('')}
         ${d.exp ? `<text x="${(x0 + bw + 2 + bw / 2).toFixed(1)}" y="${(y(d.exp) - 5).toFixed(1)}" text-anchor="middle" class="tval">${shortMoney(d.exp)}</text>` : ''}
-        <text x="${cx}" y="${H - 9}" text-anchor="middle" class="tlabel">${monthLabel(d.m, true).split(' ')[0]}</text></g>`;
+        <text x="${cx.toFixed(1)}" y="${H - 9}" text-anchor="middle" class="tlabel">${monthLabel(d.m, true).split(' ')[0]}</text></g>`;
     }).join('');
     const grid = [0.5, 1].map((f) => `<line x1="0" x2="${W}" y1="${y(max * f)}" y2="${y(max * f)}" class="tgrid"/><text x="2" y="${y(max * f) - 3}" class="taxis">${shortMoney(max * f)}</text>`).join('');
-    const cur = data[5], prev = data[4];
-    const delta = prev.exp ? Math.round(((cur.exp - prev.exp) / prev.exp) * 100) : null;
-    return `<section class="card"><div class="card-head"><h3>Last 6 months</h3>${delta !== null ? `<span class="small ${delta > 0 ? 'neg' : 'pos'}">Spending ${delta > 0 ? '▲' : '▼'} ${Math.abs(delta)}% vs ${monthLabel(prev.m, true).split(' ')[0]}</span>` : ''}</div>
-      <svg class="trend" viewBox="0 0 ${W} ${H}" role="img" aria-label="Income, spending and savings for the last 6 months">${grid}<line x1="0" x2="${W}" y1="${base}" y2="${base}" class="tbase"/>${bars}</svg>
+    const cur = data[n - 1], prev = n > 1 ? data[n - 2] : null;
+    const delta = prev && prev.exp && m <= thisMonth() ? Math.round(((cur.exp - prev.exp) / prev.exp) * 100) : null;
+    return `<section class="card"><div class="card-head"><h3>${n > 1 ? `Last ${n} months` : 'This month'}</h3>${delta !== null ? `<span class="small ${delta > 0 ? 'neg' : 'pos'}">Spending ${delta > 0 ? '▲' : '▼'} ${Math.abs(delta)}% vs ${monthLabel(prev.m, true).split(' ')[0]}</span>` : ''}</div>
+      <svg class="trend" viewBox="0 0 ${W} ${H}" role="img" aria-label="Income, spending and savings by month">${grid}<line x1="0" x2="${W}" y1="${base}" y2="${base}" class="tbase"/>${bars}</svg>
       <div class="legend dark">${series.map(([, c, l]) => `<span style="--c:${c}">${l}</span>`).join('')}</div>
     </section>`;
   }
+
 
   /* ---------- unspent budget: move to savings or to another budget ---------- */
   // Base monthly budgets plus this month's moves (settings.budgetAdj[month][category]).
@@ -923,6 +1007,41 @@
     toastHold = Date.now() + 1500;
     showNotification(title, body, 'om-budget-' + b.cat);
   }
+  function checkDues() {
+    if (!S().setupDone) return;
+    const seen = prefs.dueAlerted || {}, next = {};
+    let fired = null;
+    for (const d of live('debts').filter((x) => isInterestOnly(x) && !x.closed)) {
+      const nd = nextDue(d); if (!nd) continue;
+      const days = daysUntil(nd), level = days < 0 ? 2 : days <= 7 ? 1 : 0, key = `${d.id}:${nd}`;
+      next[key] = Math.max(level, seen[key] || 0);
+      if (level > (seen[key] || 0) && !fired) fired = { d, nd, days, amt: interestDue(d) };
+    }
+    for (const d of cards()) {
+      const cd = cardDue(d); if (!cd || cd.owed <= 0) continue;
+      const days = daysUntil(cd.nd), level = cd.overdue ? 2 : days <= 3 ? 1 : 0, key = `${d.id}:${cd.nd}`;
+      next[key] = Math.max(level, seen[key] || 0);
+      if (level > (seen[key] || 0) && !fired) fired = { d, nd: cd.nd, days: cd.overdue ? Math.min(days, -1) : days, amt: cd.owed, card: true };
+    }
+    prefs.dueAlerted = next; savePrefs();
+    if (!fired) return;
+    const { d, nd, days, amt } = fired, what = fired.card ? 'bill' : 'interest';
+    const title = days < 0 ? `⚠️ ${d.name} ${what} overdue` : `🔔 ${d.name} ${what} due ${days === 0 ? 'today' : `in ${days} day${days === 1 ? '' : 's'}`}`;
+    const body = `${money(amt)} due on ${dateLabelLong(nd)}.`;
+    if (Date.now() >= toastHold) { toast(`${title} · ${body}`, { label: 'Pay', fn: () => ACTS.payDebt({ dataset: { id: d.id } }) }); toastHold = Date.now() + 1500; }
+    showNotification(title, body, 'om-due-' + d.id);
+  }
+  function dueSoonCard() {
+    const rows = [
+      ...live('debts').filter((d) => isInterestOnly(d) && !d.closed).map((d) => ({ d, nd: nextDue(d), amt: interestDue(d), ico: '💰', what: 'interest' })),
+      ...cards().map((d) => { const cd = cardDue(d); return cd && cd.owed > 0 ? { d, nd: cd.nd, amt: cd.owed, ico: '💳', what: 'bill' } : null; }).filter(Boolean),
+    ].filter((x) => x.nd && daysUntil(x.nd) <= (x.what === 'bill' ? 10 : 30)).sort((a, b) => a.nd.localeCompare(b.nd));
+    if (!rows.length) return '';
+    return `<section class="card watch"><div class="card-head"><h3>📅 Payments due</h3></div><div class="list">${rows.map(({ d, nd, amt, ico, what }) => {
+      const days = daysUntil(nd);
+      return `<div class="row"><div class="ico">${ico}</div><div class="main"><div class="title">${esc(d.name)} ${what}</div><div class="meta ${days < 0 ? 'neg' : ''}">${days < 0 ? `Overdue ${-days} day${days === -1 ? '' : 's'}` : days === 0 ? 'Due today' : `Due ${esc(dateLabelLong(nd))} · in ${days} day${days === 1 ? '' : 's'}`}</div></div><div class="amt">${money(amt)}</div><button class="btn sm primary" data-act="payDebt" data-id="${d.id}">Pay</button></div>`;
+    }).join('')}</div></section>`;
+  }
   function budgetWatchCard() {
     const risky = budgetStatus().filter((b) => b.level > 0);
     if (!risky.length) return '';
@@ -1016,9 +1135,12 @@ How to help:
       shared_balance: Math.abs(bal) < 0.01 ? 'settled' : `${P(bal > 0 ? 'p2' : 'p1')} owes ${P(bal > 0 ? 'p1' : 'p2')} ${Math.abs(bal)}`,
       goals: live('goals').map((g) => ({ name: g.name, target: g.target, target_month: g.targetDate || '', saved: r2(goalStats(g.id).saved) })),
       general_savings: r2(goalStats('').saved),
-      debts: live('debts').filter((d) => !d.closed).map((d) => ({ name: d.name, kind: d.kind, remaining: debtStats(d).remaining, emi: d.emi, due_day: d.dueDay })),
+      debts: live('debts').filter((d) => !d.closed).map((d) => (isInterestOnly(d)
+        ? { name: d.name, kind: d.kind, repayment: `interest only every ${d.every} months, principal later`, principal_owed: debtStats(d).remaining, rate: `${d.rate}% per ${d.rateUnit || 'year'}`, next_interest: interestDue(d), next_due: nextDue(d), interest_paid_so_far: debtStats(d).interest, loan_ends: d.endDate || '' }
+        : d.kind === 'card' ? { name: d.name, kind: 'credit card', bill_to_pay: debtStats(d).remaining, due_day: d.dueDay, limit: d.limit || '', next_due: cardDue(d)?.nd || '' }
+        : { name: d.name, kind: d.kind, remaining: debtStats(d).remaining, emi: d.emi, due_day: d.dueDay })),
       plan_items: live('plans').map((p) => ({ title: p.title, kind: p.kind, amount: p.amount, recurring: !!p.recurring, start_month: p.startMonth || p.month, end_month: p.endMonth || '', due_day: p.dueDay, goal: byId('goals', p.goalId)?.name || '', debt: byId('debts', p.debtId)?.name || '', category: p.category || '' })),
-      recent_entries: live('tx').sort(sortTx).slice(0, 15).map((t) => ({ date: t.date, type: t.type, amount: t.amount, what: txInfo(t).title, by: t.by, note: t.note || '' })),
+      recent_entries: live('tx').sort(sortTx).slice(0, 15).map((t) => ({ date: t.date, type: t.type, amount: t.amount, what: txInfo(t).title, by: t.by, paid_with: methodLabel(t.method), note: t.note || '' })),
     };
   }
   async function callClaude(messages) {
@@ -1200,7 +1322,7 @@ How to help:
   /* ---------- forms ---------- */
   function txToVals(t) {
     const sh = shareOf(t);
-    return { ...t, splitMode: sh === 50 && S().defaultShare === 50 ? 'eq' : sh === S().defaultShare ? 'eq' : sh === 100 ? 'p1' : sh === 0 ? 'p2' : 'custom', share: sh, withdraw: t.withdraw ? 'on' : '' };
+    return { ...t, part: t.type === 'debtpay' ? (t.interest ? 'interest' : 'principal') : undefined, splitMode: sh === 50 && S().defaultShare === 50 ? 'eq' : sh === S().defaultShare ? 'eq' : sh === 100 ? 'p1' : sh === 0 ? 'p2' : 'custom', share: sh, withdraw: t.withdraw ? 'on' : '' };
   }
   function openTx(v = {}) {
     const st = S();
@@ -1225,11 +1347,21 @@ How to help:
     }
     if (t === 'debtpay') {
       fields += debts.length
-        ? `<label class="field"><span>Debt</span><select name="debtId">${debts.map((d) => `<option value="${d.id}" ${d.id === v.debtId ? 'selected' : ''}>${esc(d.name)} · ${money(debtStats(d).remaining)} left</option>`).join('')}</select></label>`
+        ? `<label class="field"><span>Debt</span><select name="debtId" data-rerender>${debts.map((d) => `<option value="${d.id}" ${d.id === v.debtId ? 'selected' : ''}>${esc(d.name)} · ${money(debtStats(d).remaining)} left</option>`).join('')}</select></label>${(() => {
+            const d = byId('debts', v.debtId) || debts[0];
+            if (!isInterestOnly(d)) return '';
+            const part = v.part || (v.interest === false ? 'principal' : 'interest'), nd = v.period || nextDue(d);
+            return `<div class="field"><span class="field-label">This payment is</span>${pills('part', [['interest', 'Interest'], ['principal', 'Principal (reduces the loan)']], part, 'data-rerender')}</div>
+              ${part === 'interest' && nd ? `<input type="hidden" name="period" value="${esc(nd)}"><div class="small muted">For the interest due ${esc(dateLabelLong(nd))} (${money(interestDue(d))}).</div>` : ''}`;
+          })()}`
         : `<div class="note">No debts yet. <button type="button" class="link" data-act="newDebt">Add a debt first</button></div>`;
     }
     const byLabel = { expense: 'Paid by', income: 'Received by', saving: 'From', debtpay: 'Paid by', settle: 'Who paid back' }[t];
     fields += `<div class="field"><span class="field-label">${byLabel}</span>${pills('by', whoItems(t !== 'settle'), v.by, t === 'settle' ? 'data-rerender' : '')}</div>`;
+    if (t === 'expense') {
+      const mi = methodItems(), mv = mi.some(([k]) => k === v.method) ? v.method : (mi.some(([k]) => k === prefs.lastMethod) ? prefs.lastMethod : 'upi');
+      fields += `<div class="field"><span class="field-label">Paid with</span>${pills('method', mi, mv)}</div>`;
+    }
     if (t === 'settle') fields += `<div class="note">${esc(P(v.by))} pays <b>${esc(P(other(v.by)))}</b> back for shared expenses.</div>`;
     if (t === 'expense') {
       const def = st.defaultShare;
@@ -1264,26 +1396,50 @@ How to help:
     </form>`, '[name=name]');
   }
   function openDebt(d = {}) {
+    const isCard = d.kind === 'card';
+    const io = !isCard && (d.repay === 'interest' || (!d.id && d.repay === undefined && d.kind === 'gold'));
+    const addPlanOn = d._r ? d.addPlan === 'on' : true;
     openSheet(d.id ? 'Edit debt' : 'Add debt / loan', `<form class="form" data-form="debt">
-      <input type="hidden" name="id" value="${esc(d.id || '')}">
-      <label class="field"><span>Name</span><input type="text" name="name" required maxlength="40" value="${esc(d.name || '')}" placeholder="Home loan, HDFC card, Borrowed from Dad…"></label>
+      <input type="hidden" name="id" value="${esc(d.id || '')}"><input type="hidden" name="_r" value="1"><input type="hidden" name="_kind" value="${esc(d.kind || 'loan')}">
+      <label class="field"><span>Name</span><input type="text" name="name" required maxlength="40" value="${esc(d.name || '')}" placeholder="Gold loan, Home loan, HDFC card, Borrowed from Dad…"></label>
       <div class="cols2">
-        <label class="field"><span>Type</span><select name="kind">${[['loan', 'Loan'], ['card', 'Credit card'], ['personal', 'Borrowed from someone'], ['other', 'Other']].map(([k, l]) => `<option value="${k}" ${k === d.kind ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
-        <label class="field"><span>Amount owed (start)</span><input type="number" name="amount" min="0" step="0.01" inputmode="decimal" required value="${esc(d.amount || '')}"></label>
+        <label class="field"><span>Type</span><select name="kind" data-rerender>${[['loan', 'Loan'], ['gold', 'Gold loan'], ['card', 'Credit card'], ['personal', 'Borrowed from someone'], ['other', 'Other']].map(([k, l]) => `<option value="${k}" ${k === d.kind ? 'selected' : ''}>${l}</option>`).join('')}</select></label>
+        <label class="field"><span>${io ? 'Principal (loan amount)' : isCard ? 'Amount to pay now' : 'Amount owed (start)'}</span><input type="number" name="amount" min="0" step="0.01" inputmode="decimal" required value="${esc(d.amount || '')}"></label>
       </div>
+      ${isCard ? `
+      <div class="cols2">
+        <label class="field"><span>Bill due day of month</span><input type="number" name="dueDay" min="1" max="31" step="1" required value="${esc(d.dueDay || '')}" placeholder="e.g. 5"></label>
+        <label class="field"><span>Credit limit <span class="hint">(optional)</span></span><input type="number" name="limit" min="0" step="1" inputmode="decimal" value="${esc(d.limit || '')}"></label>
+      </div>
+      <input type="hidden" name="repay" value="emi">` : `
+      <div class="field"><span class="field-label">How do you repay?</span>${pills('repay', [['emi', 'Monthly EMI'], ['interest', 'Interest only, principal later']], io ? 'interest' : 'emi', 'data-rerender')}</div>`}
+      ${isCard ? '' : io ? `
+      <div class="cols2">
+        <label class="field"><span>Interest rate %</span><input type="number" name="rate" min="0" step="0.01" inputmode="decimal" required value="${esc(d.rate || '')}" placeholder="e.g. 9"></label>
+        <label class="field"><span>Rate is</span><select name="rateUnit"><option value="year" ${d.rateUnit !== 'month' ? 'selected' : ''}>per year</option><option value="month" ${d.rateUnit === 'month' ? 'selected' : ''}>per month</option></select></label>
+      </div>
+      <div class="field"><span class="field-label">Pay interest every</span>${pills('every', [['1', '1 month'], ['3', '3 months'], ['6', '6 months'], ['12', '12 months']], String(d.every || 3))}</div>
+      <div class="cols2">
+        <label class="field"><span>Loan taken on <span class="hint">(or last interest paid)</span></span><input type="date" name="startDate" required value="${esc(d.startDate || todayISO())}"></label>
+        <label class="field"><span>Loan ends / renew by <span class="hint">(optional)</span></span><input type="date" name="endDate" value="${esc(d.endDate || '')}"></label>
+      </div>` : `
       <div class="cols2">
         <label class="field"><span>EMI / monthly payment</span><input type="number" name="emi" min="0" step="0.01" inputmode="decimal" value="${esc(d.emi || '')}"></label>
         <label class="field"><span>Interest % (info)</span><input type="number" name="rate" min="0" step="0.01" inputmode="decimal" value="${esc(d.rate || '')}"></label>
       </div>
+      <label class="field"><span>Due day of month</span><input type="number" name="dueDay" min="1" max="31" step="1" value="${esc(d.dueDay || '')}"></label>`}
       <div class="cols2">
-        <label class="field"><span>Due day of month</span><input type="number" name="dueDay" min="1" max="31" step="1" value="${esc(d.dueDay || '')}"></label>
         <label class="field"><span>Whose debt</span><select name="owner">${whoItems().map(([k, l]) => `<option value="${k}" ${k === (d.owner || 'joint') ? 'selected' : ''}>${esc(l)}</option>`).join('')}</select></label>
+        <label class="field"><span>Note</span><input type="text" name="note" maxlength="120" value="${esc(d.note || '')}" placeholder="${io ? 'Bank, pledge no., grams…' : ''}"></label>
       </div>
-      <label class="field"><span>Note</span><input type="text" name="note" maxlength="120" value="${esc(d.note || '')}"></label>
-      ${d.id ? '' : '<label class="switch"><input type="checkbox" name="addPlan" checked> Add the EMI to the monthly plan checklist</label>'}
-      <div class="note">Enter what you owe <b>today</b>. Record each payment with “Record payment” — the remaining amount goes down until you close it. If interest is added, edit the amount.</div>
+      ${d.id ? '' : `<label class="switch"><input type="checkbox" name="addPlan" ${addPlanOn ? 'checked' : ''}> ${io ? 'Remind me in Plan when interest is due' : isCard ? 'Add the card bill to the monthly plan checklist' : 'Add the EMI to the monthly plan checklist'}</label>`}
+      <div class="note">${isCard
+        ? 'When you pay for something with this card (choose it under <b>Paid with</b>), it’s added to the bill. <b>Pay bill</b> brings it down. You get a reminder 3 days before the due day, and if it’s missed.'
+        : io
+        ? 'Interest is worked out on the principal still owed. <b>Pay interest</b> keeps the loan the same; <b>Pay principal</b> reduces it. You’ll get a reminder 7 days before each due date.'
+        : 'Enter what you owe <b>today</b>. Record each payment with “Record payment” — the remaining amount goes down until you close it. If interest is added, edit the amount.'}</div>
       <div class="btns">${d.id ? `<button type="button" class="btn danger" data-act="deleteDebt" data-id="${d.id}">Delete</button>` : ''}<button class="btn primary">Save</button></div>
-    </form>`, '[name=name]');
+    </form>`, d._r ? null : '[name=name]');
   }
   function openPlan(v = {}) {
     const st = S();
@@ -1321,6 +1477,7 @@ How to help:
   }
 
   const RERENDER = {
+    debt: (v) => { const kindChanged = v._kind !== undefined && v._kind !== v.kind; const repay = kindChanged && v.kind === 'gold' ? 'interest' : kindChanged && v._kind === 'gold' ? 'emi' : v.repay; openDebt({ ...(byId('debts', v.id) || {}), ...v, repay, every: +v.every || undefined }); },
     moveBudget: (v) => { const prev = $('#sheetBody [data-form=moveBudget]')?.dataset.from; openMoveBudget({ ...v, _fromChanged: prev !== undefined && prev !== v.from }); },
     tx: (v) => openTx(v),
     plan: (v) => openPlan({ ...v, recurring: v.recurring === 'on' }),
@@ -1334,10 +1491,14 @@ How to help:
       if (v.note && v.note.trim()) t.note = v.note.trim();
       if (t.type === 'expense') {
         t.category = v.category;
+        if (v.method) { t.method = v.method; prefs.lastMethod = v.method; savePrefs(); }
         t.share = v.splitMode === 'p1' ? 100 : v.splitMode === 'p2' ? 0 : v.splitMode === 'custom' ? clamp(Math.round(+v.share || 0), 0, 100) : S().defaultShare;
       } else if (t.type === 'income') { t.category = v.category; if (v.forMonth && v.forMonth !== t.date.slice(0, 7)) t.forMonth = v.forMonth; }
       else if (t.type === 'saving') { t.goalId = v.goalId || ''; if (v.withdraw === 'on') t.withdraw = true; }
-      else if (t.type === 'debtpay') { if (!v.debtId) return toast('Add a debt first'); t.debtId = v.debtId; }
+      else if (t.type === 'debtpay') {
+        if (!v.debtId) return toast('Add a debt first'); t.debtId = v.debtId;
+        if (isInterestOnly(byId('debts', v.debtId)) && v.part !== 'principal') { t.interest = true; t.period = v.period || nextDue(byId('debts', v.debtId)); }
+      }
       else if (t.type === 'settle') { if (t.by === 'joint') t.by = prefs.me; t.to = other(t.by); }
       put('tx', t);
       if (v.planId) { const p = byId('plans', v.planId); if (p) { p.done = { ...(p.done || {}), [v.planMonth]: t.id }; put('plans', p); } }
@@ -1358,9 +1519,24 @@ How to help:
     debt(v) {
       const old = byId('debts', v.id) || {};
       const d = { ...old, id: v.id || uid(), name: v.name.trim(), kind: v.kind, amount: r2(v.amount), emi: r2(v.emi) || 0, rate: v.rate ? +v.rate : 0, dueDay: v.dueDay ? clamp(+v.dueDay, 1, 31) : 0, owner: v.owner || 'joint', note: (v.note || '').trim() };
+      if (v.repay === 'interest') {
+        Object.assign(d, { repay: 'interest', rateUnit: v.rateUnit === 'month' ? 'month' : 'year', every: clamp(+v.every || 3, 1, 12), startDate: v.startDate || todayISO(), endDate: v.endDate || '', emi: 0 });
+        d.dueDay = +d.startDate.slice(8, 10);
+      } else { d.repay = 'emi'; delete d.rateUnit; delete d.every; delete d.startDate; delete d.endDate; }
+      if (d.kind === 'card') { d.limit = r2(v.limit) || 0; d.emi = 0; } else delete d.limit;
       if (!old.id) d.createdOn = todayISO();
       put('debts', d);
-      if (!v.id && v.addPlan === 'on' && d.emi > 0) put('plans', { id: uid(), kind: 'debtpay', title: `${d.name} EMI`, amount: d.emi, debtId: d.id, dueDay: d.dueDay || 0, by: d.owner, recurring: true, startMonth: thisMonth(), done: {} });
+      if (!v.id && v.addPlan === 'on' && d.repay === 'interest') {
+        const first = nextDue(d) || addMonthsDate(d.startDate, d.every);
+        put('plans', { id: uid(), kind: 'debtpay', title: `${d.name} interest`, amount: interestDue(d), interest: true, debtId: d.id, dueDay: +first.slice(8, 10), by: d.owner, recurring: true, every: d.every, startMonth: first.slice(0, 7), done: {} });
+      }
+      // Editing an interest-only loan keeps its reminder in step (start month, how often, due day).
+      if (v.id && d.repay === 'interest') for (const pl of live('plans').filter((x) => x.debtId === d.id && x.interest)) {
+        const first = addMonthsDate(d.startDate, d.every);
+        put('plans', { ...pl, every: d.every, startMonth: first.slice(0, 7), dueDay: +first.slice(8, 10), title: `${d.name} interest` });
+      }
+      if (!v.id && v.addPlan === 'on' && d.kind === 'card' && d.dueDay) put('plans', { id: uid(), kind: 'debtpay', title: `${d.name} bill`, amount: 0, card: true, debtId: d.id, dueDay: d.dueDay, by: d.owner, recurring: true, startMonth: thisMonth(), done: {} });
+      if (!v.id && v.addPlan === 'on' && d.repay !== 'interest' && d.kind !== 'card' && d.emi > 0) put('plans', { id: uid(), kind: 'debtpay', title: `${d.name} EMI`, amount: d.emi, debtId: d.id, dueDay: d.dueDay || 0, by: d.owner, recurring: true, startMonth: thisMonth(), done: {} });
       commit(); closeSheet(); toast('Debt saved');
     },
     plan(v) {
@@ -1550,7 +1726,13 @@ How to help:
       if (!confirm(`Delete “${d.name}”? Its payments stay in history. Use “Close debt” instead if it’s paid off.`)) return;
       del('debts', d.id); commit(); closeSheet();
     },
-    payDebt: (el) => { const d = byId('debts', el.dataset.id); openTx({ type: 'debtpay', debtId: d.id, amount: d.emi ? Math.min(d.emi, debtStats(d).remaining) : '', by: d.owner && d.owner !== 'joint' ? d.owner : prefs.me }); },
+    payDebt: (el) => {
+      const d = byId('debts', el.dataset.id), by = d.owner && d.owner !== 'joint' ? d.owner : prefs.me;
+      if (isInterestOnly(d)) return openTx({ type: 'debtpay', debtId: d.id, part: 'interest', period: nextDue(d), amount: interestDue(d) || '', by, note: '' });
+      if (d.kind === 'card') return openTx({ type: 'debtpay', debtId: d.id, amount: debtStats(d).remaining || '', by });
+      openTx({ type: 'debtpay', debtId: d.id, amount: d.emi ? Math.min(d.emi, debtStats(d).remaining) : '', by });
+    },
+    payPrincipal: (el) => { const d = byId('debts', el.dataset.id); openTx({ type: 'debtpay', debtId: d.id, part: 'principal', amount: '', by: d.owner && d.owner !== 'joint' ? d.owner : prefs.me }); },
     closeDebt: (el) => {
       const d = byId('debts', el.dataset.id); if (!d) return;
       const rem = debtStats(d).remaining;
@@ -1575,6 +1757,8 @@ How to help:
       const m = ui.month;
       const day = p.dueDay ? clamp(p.dueDay, 1, daysInMonth(m)) : 1;
       const date = m === thisMonth() ? todayISO() : `${m}-${pad(day)}`;
+      if (p.card) { const d = byId('debts', p.debtId); return openTx({ type: 'debtpay', debtId: p.debtId, amount: d ? debtStats(d).remaining || '' : '', by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m }); }
+      if (p.interest) { const d = byId('debts', p.debtId); const due = d && dueDates(d, 400).find((x) => x.startsWith(m)); return openTx({ type: 'debtpay', debtId: p.debtId, part: 'interest', period: due || nextDue(d), amount: d ? interestDue(d) : p.amount, by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m }); }
       openTx({ type: p.kind, amount: p.amount, category: p.category, goalId: p.goalId, debtId: p.debtId, by: p.by || prefs.me, date, note: p.title, planId: p.id, planMonth: m });
     },
     planUndo: (el) => {
@@ -1752,7 +1936,7 @@ How to help:
         if (localChanged) {
           const a = document.activeElement;
           if (!$('#sheet').hidden || (a && a.matches('input, textarea, select') && ui.tab === 'settings')) sheetOnClose = render; else render();
-          checkBudgets();
+          checkBudgets(); checkDues();
         }
         if (remote && sameData(merged, remote.data)) { ok = true; break; }
         let res = await putRemote(merged, remote?.sha);
@@ -1820,5 +2004,6 @@ How to help:
 
   render();
   checkBudgets();
+  checkDues();
   sync();
 })();
