@@ -1,0 +1,6 @@
+*.backup.json
+our-money-backup-*.json
+our-money-*.csv
+node_modules/
+.DS_Store
+Thumbs.db
