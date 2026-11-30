@@ -306,7 +306,9 @@
       if (salaryDateFor(next) <= todayISO() && salaryMonthFor(todayISO()) === next) months.push(next);
     }
     const out = [];
+    const all = live('tx'), first = all.length ? all.reduce((a, t) => (monthOf(t) < a ? monthOf(t) : a), '9999-99') : thisMonth();
     for (const mm of months) for (const p of PEOPLE) {
+      if (mm < first) continue; // no reminders for months before you started
       const amt = +S().salary[p] || 0;
       if (!amt) continue;
       const got = txIn(mm).some((t) => t.type === 'income' && t.by === p && /salary/i.test(t.category || ''));
@@ -1310,8 +1312,19 @@ How to help:
     },
     profile(v) {
       prefs.me = v.me || prefs.me; savePrefs();
-      setSettings({ people: { p1: v.p1.trim(), p2: v.p2.trim() }, salary: { p1: r2(v.sal1), p2: r2(v.sal2) }, salaryDay: clamp(Math.round(+v.salaryDay || 0), 0, 31), currency: v.currency, defaultShare: clamp(Math.round(+v.share || 50), 0, 100) });
-      commit(); toast('Saved');
+      const oldDay = S().salaryDay, newDay = clamp(Math.round(+v.salaryDay || 0), 0, 31);
+      setSettings({ people: { p1: v.p1.trim(), p2: v.p2.trim() }, salary: { p1: r2(v.sal1), p2: r2(v.sal2) }, salaryDay: newDay, currency: v.currency, defaultShare: clamp(Math.round(+v.share || 50), 0, 100) });
+      // Salary day turned on/changed: recent salaries already entered move to the month they're really for.
+      let moved = 0, to = '';
+      if (newDay !== oldDay) {
+        const since = addMonths(thisMonth(), -2);
+        for (const t of live('tx')) {
+          if (t.type !== 'income' || !/salary/i.test(t.category || '') || t.date.slice(0, 7) < since) continue;
+          const want = salaryMonthFor(t.date), cur = monthOf(t);
+          if (want !== cur) { const n = { ...t }; if (want === t.date.slice(0, 7)) delete n.forMonth; else n.forMonth = want; put('tx', n); moved++; to = want; }
+        }
+      }
+      commit(); toast(moved ? `Saved · ${moved} salar${moved === 1 ? 'y' : 'ies'} now count for ${monthLabel(to)}` : 'Saved');
     },
     cats(v) {
       const lines = (s) => [...new Set(String(s || '').split('\n').map((x) => x.trim()).filter(Boolean))];
