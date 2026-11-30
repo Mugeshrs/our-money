@@ -629,10 +629,22 @@
         <label class="field"><span>Currency</span><select name="currency">${options(CURRENCIES, S().currency)}</select></label>
         <button class="btn primary block">Get started</button>
       </form>
+      <form class="card form" data-form="connect">
+        <h3>Already using it? Connect this phone</h3>
+        <p class="small muted" style="margin:0">Set up on another phone or computer already? Enter the same GitHub details to bring all your data here.</p>
+        <div class="cols2">
+          <label class="field"><span>GitHub username</span><input type="text" name="owner" required autocapitalize="off" spellcheck="false" placeholder="your-username"></label>
+          <label class="field"><span>Private data repo</span><input type="text" name="repo" required autocapitalize="off" spellcheck="false" value="our-money-data"></label>
+        </div>
+        <label class="field"><span>Access token</span><input type="password" name="token" required autocomplete="off" spellcheck="false" placeholder="github_pat_…"></label>
+        <div class="field"><span class="field-label">Who uses this phone?</span>${pills('who', [['p1', 'Me (I set it up)'], ['p2', 'My partner']], 'p1')}</div>
+        <button class="btn primary block">Connect &amp; sync</button>
+      </form>
       <form class="card form" data-form="joincode">
-        <h3>I’m joining my partner</h3>
-        <p class="small muted" style="margin:0">Paste the setup code from your partner’s Settings → “Set up your partner’s phone”.</p>
+        <h3>Got a setup code?</h3>
+        <p class="small muted" style="margin:0">Paste the code from Settings → “Copy setup code” on the phone that’s already set up.</p>
         <label class="field"><span>Setup code</span><input type="text" name="code" required autocomplete="off" spellcheck="false" placeholder="OM1…"></label>
+        <div class="field"><span class="field-label">This phone is for</span>${pills('who', [['partner', 'The partner (code was made for me)'], ['same', 'The same person who made the code']], 'partner')}</div>
         <button class="btn block">Join &amp; sync</button>
       </form>
       <div class="note">Everything stays on this device until you connect your own private GitHub repo for syncing.</div>
@@ -1322,7 +1334,7 @@ How to help:
       let c;
       try { c = JSON.parse(b64dec(String(v.code).trim().replace(/^OM1/, ''))); } catch { return toast('That setup code is not valid'); }
       Object.assign(prefs.sync, { owner: c.o, repo: c.r, branch: c.b || 'main', path: c.p || 'data.json', token: c.t });
-      if (c.me) prefs.me = c.me;
+      if (c.me) prefs.me = v.who === 'same' ? other(c.me) : c.me;
       if (c.k) prefs.aiKey = c.k;
       savePrefs();
       toast('Connecting…');
@@ -1330,6 +1342,19 @@ How to help:
       if (ok && !S().setupDone) toast('Connected, but your partner hasn’t finished setup yet');
       else toast(ok ? 'Joined and synced ✔' : 'Could not sync — check the code');
       ui.tab = 'home'; render();
+    },
+    async connect(v) {
+      let owner = v.owner.trim().replace(/^@/, ''), repo = v.repo.trim().replace(/\.git$/, '').replace(/\/+$/, '');
+      const m = repo.match(/(?:github\.com\/)?([^/\s]+)\/([^/\s]+)$/);
+      if (m) { if (!owner) owner = m[1]; repo = m[2]; }
+      Object.assign(prefs.sync, { owner, repo, branch: 'main', path: 'data.json', token: v.token.replace(/\s+/g, '') });
+      prefs.me = v.who === 'p2' ? 'p2' : 'p1';
+      savePrefs();
+      toast('Connecting…');
+      const ok = await sync(true);
+      if (!ok) { toast(`Could not connect: ${syncState.msg || 'check your internet connection'}`); return; }
+      if (!S().setupDone) { toast('Connected, but no data was found yet. Set up the app on the first phone, or start fresh here.'); render(); return; }
+      ui.tab = 'home'; render(); toast(`Connected ✔ Welcome back, ${P(prefs.me)}`);
     },
     aiAsk(v, _s, f) { askAI(v.q); },
     aiKey(v) { prefs.aiKey = (v.key || '').trim(); savePrefs(); render(); toast(prefs.aiKey ? 'Claude API key saved on this device' : 'Claude API key removed'); },
