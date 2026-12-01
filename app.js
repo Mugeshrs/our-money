@@ -233,12 +233,12 @@
   // Cards of the person paying (and joint cards).
   function methodItems(by) {
     const mine = cards().filter((c) => !by || by === 'joint' || !c.owner || c.owner === 'joint' || c.owner === by);
-    return [['cash', '💵 Cash'], ['upi', '📱 UPI'], ...mine.map((c) => [`card:${c.id}`, `💳 ${c.owner && c.owner !== 'joint' && by === 'joint' ? P(c.owner) + '’s ' : ''}${c.name}`]), ['debit', '🏧 Debit card'], ['bank', '🏦 Bank']];
+    return [['cash', '💵 Cash'], ['upi', '📱 UPI'], ...mine.map((c) => [`card:${c.id}`, `💳 ${c.owner && c.owner !== 'joint' && by === 'joint' ? P(c.owner) + '’s ' : ''}${c.name}`]), ...(mine.length ? [] : [['credit', '💳 Credit card']]), ['bank', '🏦 Bank']];
   }
   function methodLabel(m) {
     if (!m) return '';
     if (m.startsWith('card:')) { const c = byId('debts', m.slice(5)); return `💳 ${c ? c.name : 'Credit card'}`; }
-    return { cash: '💵 Cash', upi: '📱 UPI', debit: '🏧 Debit card', bank: '🏦 Bank' }[m] || m;
+    return { cash: '💵 Cash', upi: '📱 UPI', credit: '💳 Credit card', debit: '🏧 Debit card', bank: '🏦 Bank' }[m] || m;
   }
   // Credit card bill: due on d.dueDay each month. Paid if a payment was recorded in the 25 days before it.
   function cardDue(d) {
@@ -1389,7 +1389,7 @@ How to help:
       const onCard = String(v.by).startsWith('card:') ? byId('debts', v.by.slice(5)) : null;
       if (onCard) fields += `<div class="note">💳 Added to <b>${esc(onCard.name)}</b>’s bill${onCard.owner && onCard.owner !== 'joint' ? ` (paid by ${esc(P(onCard.owner))})` : ''}. You’ll be reminded before the due date.</div>`;
       else {
-        const mi = methodItems(v.by).filter(([k]) => !k.startsWith('card:')), mv = mi.some(([k]) => k === v.method) ? v.method : (mi.some(([k]) => k === prefs.lastMethod) ? prefs.lastMethod : 'upi');
+        const mi = methodItems(v.by), mv = mi.some(([k]) => k === v.method) ? v.method : (mi.some(([k]) => k === prefs.lastMethod) ? prefs.lastMethod : 'upi');
         fields += `<div class="field"><span class="field-label">Paid with</span>${pills('method', mi, mv)}</div>`;
       }
     }
